@@ -621,6 +621,195 @@ defmodule Ferricstore.Flow.LMDBRebuilderTest do
     end
   end
 
+  test "reconciliation deletes two states sharing one composite counter in one batch" do
+    data_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "ferricstore_lmdb_reconcile_shared_counter_deletes_#{System.unique_integer([:positive])}"
+      )
+
+    shard_path = Ferricstore.DataDir.shard_data_path(data_dir, 0)
+    lmdb_path = Ferricstore.Flow.LMDB.path(shard_path)
+    keydir = :ets.new(:lmdb_rebuilder_shared_counter_deletes_keydir, [:set])
+    definition = ActiveCompositeProvider.definition()
+    partition = "tenant-shared-counter-deletes"
+
+    ctx = %{
+      name: :lmdb_rebuilder_shared_counter_deletes,
+      query_index_provider: ActiveCompositeProvider
+    }
+
+    [first, second, kept] =
+      records =
+      for {id, sequence} <- [{"deleted-a", 1}, {"deleted-b", 2}, {"kept", 3}],
+          do: active_record(id, partition, sequence)
+
+    deleted_keys = for record <- [first, second], do: Keys.state_key(record.id, partition)
+
+    on_exit(fn -> Ferricstore.Test.LMDBFixture.cleanup_data_dir!(data_dir) end)
+
+    true = :ets.insert(keydir, Enum.map(records, &hot_state_entry(&1, 0)))
+    assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+
+    for prefix <- [[partition], [partition, "queued"]] do
+      assert {:ok, 3} = CompositeCounter.read(lmdb_path, definition, nil, prefix)
+    end
+
+    true = :ets.insert(keydir, Enum.map(deleted_keys, &deleted_state_entry/1))
+
+    # Both deletes decrement the same counters inside one atomic write.
+    assert {:ok, pages} = LMDBRebuilder.__select_state_entries_for_test__(keydir)
+
+    assert Enum.any?(pages, fn page ->
+             Enum.all?(deleted_keys, &List.keymember?(page, &1, 0))
+           end)
+
+    for _pass <- 1..2 do
+      assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+
+      for state_key <- deleted_keys do
+        assert :not_found = Ferricstore.Flow.LMDB.get(lmdb_path, state_key)
+
+        assert :not_found =
+                 Ferricstore.Flow.LMDB.get(lmdb_path, CompositeIndex.reverse_key(state_key))
+      end
+
+      assert {:ok, _row} =
+               Ferricstore.Flow.LMDB.get(lmdb_path, Keys.state_key(kept.id, partition))
+
+      for prefix <- [[partition], [partition, "queued"]] do
+        assert {:ok, 1} = CompositeCounter.read(lmdb_path, definition, nil, prefix)
+      end
+    end
+  end
+
+  test "reconciliation deletes a state and adds a live row on one composite counter in one batch" do
+    data_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "ferricstore_lmdb_reconcile_delete_and_live_#{System.unique_integer([:positive])}"
+      )
+
+    shard_path = Ferricstore.DataDir.shard_data_path(data_dir, 0)
+    lmdb_path = Ferricstore.Flow.LMDB.path(shard_path)
+    keydir = :ets.new(:lmdb_rebuilder_delete_and_live_keydir, [:set])
+    definition = ActiveCompositeProvider.definition()
+    partition = "tenant-delete-and-live"
+
+    ctx = %{
+      name: :lmdb_rebuilder_delete_and_live,
+      query_index_provider: ActiveCompositeProvider
+    }
+
+    deleted = active_record("deleted", partition, 1)
+    kept = active_record("kept", partition, 2)
+    live = active_record("live", partition, 3)
+    deleted_key = Keys.state_key(deleted.id, partition)
+    live_key = Keys.state_key(live.id, partition)
+
+    on_exit(fn -> Ferricstore.Test.LMDBFixture.cleanup_data_dir!(data_dir) end)
+
+    true = :ets.insert(keydir, [hot_state_entry(deleted, 0), hot_state_entry(kept, 0)])
+    assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+    assert {:ok, 2} = CompositeCounter.read(lmdb_path, definition, nil, [partition])
+
+    true = :ets.insert(keydir, [deleted_state_entry(deleted_key), hot_state_entry(live, 0)])
+
+    # The delete's projection ops and the live row's projection ops change the
+    # same counters inside one atomic write.
+    assert {:ok, pages} = LMDBRebuilder.__select_state_entries_for_test__(keydir)
+
+    assert Enum.any?(pages, fn page ->
+             List.keymember?(page, deleted_key, 0) and List.keymember?(page, live_key, 0)
+           end)
+
+    for _pass <- 1..2 do
+      assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+
+      assert :not_found = Ferricstore.Flow.LMDB.get(lmdb_path, deleted_key)
+
+      assert :not_found =
+               Ferricstore.Flow.LMDB.get(lmdb_path, CompositeIndex.reverse_key(deleted_key))
+
+      assert {:ok, _row} = Ferricstore.Flow.LMDB.get(lmdb_path, live_key)
+
+      assert {:ok, _reverse} =
+               Ferricstore.Flow.LMDB.get(lmdb_path, CompositeIndex.reverse_key(live_key))
+
+      for prefix <- [[partition], [partition, "queued"]] do
+        assert {:ok, 2} = CompositeCounter.read(lmdb_path, definition, nil, prefix)
+      end
+    end
+  end
+
+  test "reconciliation keeps one composite counter exact when a delete and a live row land in separate batches" do
+    data_dir =
+      Path.join(
+        System.tmp_dir!(),
+        "ferricstore_lmdb_reconcile_split_counter_#{System.unique_integer([:positive])}"
+      )
+
+    shard_path = Ferricstore.DataDir.shard_data_path(data_dir, 0)
+    lmdb_path = Ferricstore.Flow.LMDB.path(shard_path)
+    keydir = :ets.new(:lmdb_rebuilder_split_counter_keydir, [:set])
+    definition = ActiveCompositeProvider.definition()
+    page_records = Ferricstore.Flow.Query.Limits.max_projection_page_records()
+    partition = "tenant-split-counter"
+    filler_partition = "tenant-split-filler"
+
+    ctx = %{
+      name: :lmdb_rebuilder_split_counter,
+      query_index_provider: ActiveCompositeProvider
+    }
+
+    deleted = active_record("deleted", partition, 1)
+    live = active_record("live", partition, 2)
+    deleted_key = Keys.state_key(deleted.id, partition)
+    live_key = Keys.state_key(live.id, partition)
+
+    # The live row and the filler fill the first batch exactly. Delete markers
+    # sort after every file location, so the delete lands in the next batch.
+    fillers =
+      for index <- 1..(page_records - 1),
+          do: active_record("filler-#{index}", filler_partition, index + 10)
+
+    on_exit(fn -> Ferricstore.Test.LMDBFixture.cleanup_data_dir!(data_dir) end)
+
+    true = :ets.insert(keydir, hot_state_entry(deleted, 0))
+    assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+    assert {:ok, 1} = CompositeCounter.read(lmdb_path, definition, nil, [partition])
+
+    true = :ets.insert(keydir, deleted_state_entry(deleted_key))
+
+    true =
+      :ets.insert(
+        keydir,
+        [live | fillers]
+        |> Enum.with_index(1)
+        |> Enum.map(fn {record, offset} -> hot_state_entry(record, offset) end)
+      )
+
+    assert {:ok, pages} = LMDBRebuilder.__select_state_entries_for_test__(keydir)
+    page_of = fn key -> Enum.find_index(pages, &List.keymember?(&1, key, 0)) end
+    assert page_of.(live_key) < page_of.(deleted_key)
+
+    for _pass <- 1..2 do
+      assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+
+      assert :not_found = Ferricstore.Flow.LMDB.get(lmdb_path, deleted_key)
+      assert {:ok, _row} = Ferricstore.Flow.LMDB.get(lmdb_path, live_key)
+
+      for prefix <- [[partition], [partition, "queued"]] do
+        assert {:ok, 1} = CompositeCounter.read(lmdb_path, definition, nil, prefix)
+      end
+
+      filler_count = length(fillers)
+
+      assert {:ok, ^filler_count} =
+               CompositeCounter.read(lmdb_path, definition, nil, [filler_partition])
+    end
+  end
+
   test "large composite reconciliation preserves every row and count across bounded pages" do
     unique = System.unique_integer([:positive])
 
@@ -1194,6 +1383,16 @@ defmodule Ferricstore.Flow.LMDBRebuilderTest do
       root_flow_id: id
     }
   end
+
+  defp hot_state_entry(record, offset) do
+    encoded = Ferricstore.Flow.encode_record(record)
+
+    {Keys.state_key(record.id, record.partition_key), encoded, 0, 0, 7, offset,
+     byte_size(encoded)}
+  end
+
+  defp deleted_state_entry(state_key),
+    do: {state_key, nil, 0, :flow_state_deleted, :deleted, 0, 0}
 
   defp terminal_record(id, partition_key, sequence) do
     id
