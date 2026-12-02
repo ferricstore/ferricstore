@@ -54,11 +54,11 @@ jobs:
           - sdk: Python
             id: python
             repository: ferricstore/ferricstore-python
-            ref: bb1382626e41735eac61a18a25fb37076a8cf657
+            ref: aa8acf4fee47cd45a0b951a06445e16863af41a2
           - sdk: TypeScript
             id: typescript
             repository: ferricstore/ferricstore-typescript
-            ref: c7ecc10a90cd4c8ce7b2e6b818c28e889e222b63
+            ref: 58227514040cc61336935b0451320dbcfbc2d843
           - sdk: Elixir
             id: elixir
             repository: ferricstore/ferricstore-elixir
@@ -125,7 +125,12 @@ jobs:
         working-directory: sdk
         env:
           FERRICSTORE_CANDIDATE_IMAGE: ${{ env.FERRICSTORE_SDK_IMAGE }}
-        run: mise run integration:candidate
+        run: |
+          # The pinned SDK's mise.toml names temurin-21.0.12+101.0.LTS, which
+          # mise no longer lists, and `mise run` installs every pinned tool
+          # first; use the Java 21 the toolchain step installed instead.
+          sed -i 's/^java = "temurin-21\.0\.12+101\.0\.LTS"$/java = "temurin-21"/' mise.toml
+          mise run integration:candidate
 
       - name: Run official Go integration suite
         if: matrix.id == 'go'

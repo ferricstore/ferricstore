@@ -4,6 +4,507 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- Apply drops the apply-projection cache entries of the keys an entry
+  overwrites in one call per entry. Each overwritten key took the cache lock
+  and updated its counters on its own, and on a standalone node every Flow
+  write overwrites cached keys: about 54k lock rounds a second on the Python
+  SDK queue benchmark. With it, throughput rose from about 20.0k to 21.6k
+  Flows/s and server CPU fell from 555 to 511 ms per 1,000 Flows (100k Flows,
+  16 shards, Apple M4 Max, level 12).
+
+## 0.12.23 - 2026-11-20
+
+- A native client that spreads requests over many lanes no longer runs the
+  server out of lanes. A connection kept a lane process, and a slot of the
+  server-wide lane budget (`native_max_global_lanes`, 32 per scheduler), for
+  every lane id it had used until it closed; the Python SDK spreads requests
+  over 32 lanes on each connection, so one queue benchmark client with 48
+  connections hit the budget after about 250k Flows, and further requests got
+  `ERR native global lane limit exceeded`. Lanes idle for
+  `native_lane_idle_ms` (5 s) now stop, and when the budget is full a
+  connection stops its own idle lanes before refusing a new one.
+
+## 0.12.22 - 2026-11-20
+
+- Flow commands use about half the server CPU per Flow. Since 0.8.0, encoding
+  and decoding Flow records and planning claims ran on dirty CPU schedulers,
+  and moving each call to a dirty scheduler and back cost more than the work
+  itself. These calls run on normal schedulers again; inputs too large to
+  finish well inside a millisecond still go to a dirty scheduler. On the
+  Python SDK queue benchmark (100k Flows, 16 shards, one client, Apple M4 Max)
+  server CPU fell from about 1.09 s to 0.55 s per 1,000 Flows and throughput
+  rose from about 11.4k to 17.2k Flows/s.
+
+- The Flow LMDB writer catches up after a burst in about half the CPU. When a
+  shard's projection was rebuilt (as it is after terminal writes), each
+  completed Flow pruned from memory checked on its own that its source row was
+  on disk, which read and decoded the Raft command's whole batch once per Flow.
+  The rows of each rebuild chunk are now checked together, reading each batch
+  once. On the Python SDK queue benchmark (100k Flows, 16 shards, Apple M4 Max)
+  the work after the run fell from about 186 to 78 CPU seconds.
+
+- A claim without a partition key on an empty queue costs about a third of the
+  server CPU it did. Each priority the claim tries (2, 1 and 0 when none is
+  given) checked every shard's index on its own; one check per shard now covers
+  all of them, and the shard's partition tags are computed once instead of on
+  every check. With 16 workers polling an empty queue on a 16-shard node, the
+  server spent about 4.6 ms of CPU per claim (34 ms at feature level 0, where
+  the check also reads the cold due rows); now about 1.5 ms (10 ms).
+
+- New native connections succeed while the server is saturated. HELLO, PING,
+  QUIT, GOAWAY, STARTUP and WINDOW_UPDATE took a slot of the server-wide
+  execution budget without waiting, and under load lanes queue for those slots,
+  so every handshake got `ERR native global execution limit exceeded` for as
+  long as the load lasted. With four Python SDK queue benchmark clients started
+  together, a third of each client's producer connections failed this way.
+  These frames now skip the execution budget; other control commands, such as
+  AUTH and OPTIONS, still take a slot.
+
+- Plug is 1.20.4, the fix for EEF-CVE-2026-120287 (GHSA-qj4r-jh2r-rw3f, the
+  multipart `:length` limit). FerricStore does not parse multipart bodies, so
+  it was not affected; the update keeps dependency audits clean.
+
+## 0.12.21 - 2026-11-14
+
+- A text `FLOW.GET`, `FLOW.CLAIM_DUE` or `FLOW.RECLAIM` (as sent over HTTP or
+  RESP) with more than one `VALUE name` option returns every named value. Each
+  `VALUE` became its own option and only the first was read, so a read of
+  `VALUE tenant VALUE rows` returned `tenant` alone.
+
+## 0.12.20 - 2026-11-13
+
+- A text Flow item command (`FLOW.SPAWN_CHILDREN`, `FLOW.CREATE_MANY`, and the
+  `*_MANY` terminal commands, as sent over HTTP) no longer fails when an option
+  value is spelled `items`. The parser ended the options at the first token
+  spelled `ITEMS`, so `GROUP items` or `TYPE items` lost its value and the
+  command failed with `ERR unsupported command AST`. `ITEMS` now ends the
+  options only where an option name is expected.
+
+- A malformed text Flow item command returns the parser's error, such as
+  `ERR syntax error` for an unknown option or an incomplete item, instead of
+  `ERR unsupported command AST`. An incomplete `FLOW.SPAWN_CHILDREN` or
+  `FLOW.CREATE_MANY` item list no longer raises in the command handler.
+
+- Deleting members of a hash, set or sorted set past the promotion threshold
+  (100 entries by default), or deleting the whole key, no longer leaves the
+  members' keys in the shard's WARaft storage process. The keys were marked
+  deleted for the reads of a transaction, but outside one nothing cleared the
+  marks: they stayed until a transaction next ran on the shard, and the
+  memory grew with every such delete. A sorted-set write on the shard went
+  through all of them for each member while the set was below the threshold;
+  after a 100,000-field hash was deleted, a 250-member ZADD took 4.4 s
+  instead of 60 ms, and on a slow runner it timed out.
+
+- The Flow LMDB writer persists its replay-safe index once for all the
+  requests waiting for it, instead of once per request. A shard can ask once
+  per Raft entry, and each persist syncs the marker file twice, so under a
+  burst of writes the writer fell behind and kept the disk syncing for
+  seconds after the burst ended.
+
+- A process killed while it started the WARaft backend no longer leaves the
+  startup write fence up. The fence is cleared when the start returns, and a
+  killed process never returns, so every write was refused as
+  `:backend_unavailable` until the backend was next started. The fence now
+  belongs to the starting process and drops when it dies.
+
+## 0.12.19 - 2026-11-08
+
+- History a Flow history projector held when it was killed outright is no
+  longer lost for good. A killed projector runs no shutdown code, so the
+  history it had not written yet went with it, and only Raft can write it
+  again, by replaying the commands on the next start. But once newer history
+  on the shard was written, it counted as durable past the lost history, and
+  the next start did not replay that far back. The projector that takes over
+  now sees what its predecessor took with it and keeps history on the shard
+  from counting as durable past it until the node restarts, logging an error
+  that says so; meanwhile consistent history reads on the shard fail and its
+  Raft log is not trimmed. The projector also gets 120 s instead of 5 s to
+  stop, so a supervisor stopping it mid-flush no longer kills it.
+
+- Consistent history reads no longer fail for good after a Flow history
+  projector is killed between syncing a batch to the history log and
+  publishing it. A projector killed outright runs no shutdown code; its
+  successor recovered the batch from the log, but did not know the log
+  covered the batch's Raft index. Once WARaft asked for that index, every
+  projector flush, and so every `FLOW.HISTORY` with `consistent_projection`,
+  failed with "flow history projection unavailable" until newer history
+  reached the shard or the node restarted. The projector now marks how far
+  the log goes as soon as a batch is synced, and a successor that recovered
+  counts it as flushed.
+
+- Retention no longer removes a terminal Flow while some of its history
+  waits in the history projector's overflow queue. History goes there while
+  the projector's queue is full or the projector restarts, and retention
+  waited only for the queue. It removed the history it could see, and the
+  rest landed later for a Flow that no longer existed: a Flow created later
+  under the same ID listed those events before its own.
+
+- History that retention removed no longer comes back after a restart.
+  Startup recovery reads the active history log file again (up to 128 MiB
+  by default) and indexes every entry in it, and retention removed a Flow's
+  history entries only from the indexes. A restart indexed them again: a
+  Flow created later under the same ID listed the old Flow's events before
+  its own, and the entries stayed in the indexes for good. Retention now
+  writes tombstones for them to the history log, through the history
+  projector.
+
+- `FLOW.INFO` and `FLOW.STATS` no longer keep counting a terminal Flow after
+  retention removes it. A terminal Flow keeps its state, parent, root and
+  correlation index entries in memory after its record moves to LMDB, so
+  lists without `include_cold` keep listing it, but retention cleanup left
+  those entries behind. Lists skipped the missing Flow, while the counts
+  stayed inflated and the in-memory indexes grew with every Flow retention
+  removed.
+
+- A Flow history projector that stops or crashes no longer loses the history
+  it has not written yet. Events wait in the projector for up to its flush
+  interval (1 s by default), and a restart, such as the shard supervisor's
+  after repeated shard crashes, dropped them for good: the Flow's state was
+  right but its history missed those events, since applying a command again
+  over the state it already left writes no history. The projector now hands
+  them to its successor through the overflow queue, which outlives it.
+
+- A Flow rewound out of a terminal state and claimed again before the LMDB
+  writer flushed no longer stays counted in that terminal state. A claim
+  queues only a query-row projection, and the writer, keeping one projection
+  per Flow in a flush, kept the claim's and dropped the rewind's full
+  projection, which deletes the terminal row. `FLOW.INFO` with
+  `consistent_projection` or `include_cold` then counted the Flow in both
+  its new state and the old terminal one. The writer now projects the kept
+  projection in full when it replaces a full one.
+
+- A node that lost a large Bloom, Cuckoo, Count-Min or Top-K file gets it
+  back. A replica asked for its copy while it was still copying the file
+  aside answered that it had applied the repair without one, because its
+  check for the copy ran before it waited for that apply to finish. When
+  every replica was still copying, which a file of a few megabytes made
+  likely, the node concluded no copy existed and the key stayed damaged on
+  it. The replica now looks for its copy again after the apply finishes.
+
+## 0.12.18 - 2026-11-07
+
+- The HTTP server takes Cowboy and Cowlib fixes for three security
+  advisories, pinned to their upstream commits until Hex releases include
+  them: EEF-CVE-2026-115701 (HIGH), where Cowboy buffered pipelined HTTP/1.1
+  data without bound while a request ran, so one client could exhaust the
+  server's memory; EEF-CVE-2026-43966, response splitting through non-VCHAR
+  bytes in structured headers; and EEF-CVE-2026-113431 (HIGH), HPACK
+  amplification through an unbounded decoded HTTP/2 header list.
+
+- Below feature level 8, a hibernating Flow no longer leaves the LMDB writer
+  failing every flush with `compare_failed` on its `flow-active-by-state`
+  row. Parking a Flow compares that row with the value apply read in LMDB,
+  but a dirty-projection reconcile that runs before the writer flushes the
+  park rewrites it in the hot form, since the Flow's keydir row stays until
+  the park is written. The compare could then never pass, so each retry
+  failed the same way and the shard's mirror stayed degraded. Any Flow that
+  is written again while parked could hit it, for example by a signal. The
+  writer now compares against the row as it finds it and removes the active
+  rows that row lists, after checking that they belong to the same Flow.
+
+- Reconciling a shard's LMDB projection works for Flows whose state key is
+  longer than 256 bytes (an id over 204 bytes). Index reverse rows keep a
+  state key raw up to 256 bytes and a digest beyond that, and two rebuild
+  steps read the owner back out of the reverse key: the FIFO lane rebuild
+  then failed with `fifo_lane_reverse_owner_mismatch`, and the stale
+  terminal cleanup with `terminal_state_key_mismatch`. Either marked the
+  reconcile unhealthy, so after completing such a Flow every flush failed
+  and the shard's mirror stayed degraded. The FIFO lane owner is now rebuilt
+  from its lane entry and the terminal owner from its terminal index entry,
+  each checked against the reverse key; a terminal row whose owner cannot be
+  found is left alone.
+
+- Flow names a create, claim or transition writes are limited: a type up to
+  128 bytes, a state up to 64 (as state metadata already required), a
+  worker up to 256, a correlation id up to 256 and a child group id up to
+  128. A longer one is rejected with `ERR flow <field> is longer than <n>
+  bytes`. They are kept in the record, index keys and history. Commands
+  that only read or match a name, such as a claim's type and state filter,
+  still take longer ones, so Flows stored with them keep working.
+
+- New Flows take partition keys of up to 256 bytes, rejecting a longer one
+  with `ERR flow partition_key is longer than 256 bytes`. A partition key is
+  stored in the record and in every index entry that leads with it. Spawned
+  children may still inherit a parent's longer partition key, and Flows
+  stored under one keep working.
+
+- New Flows take ids of up to 256 bytes. `FLOW.CREATE`, `FLOW.CREATE_MANY`,
+  `FLOW.START_AND_CLAIM` and spawned children reject a longer id with `ERR
+  flow id is longer than 256 bytes`, before anything is written; before, an
+  id could be as long as a key (about 64 KB). An id is part of every key and
+  index row a Flow owns: with 5,000 Flows on one shard, 1 KB ids took 12 KB of
+  BEAM memory and 57 KB of LMDB per Flow against 4.8 KB and 27 KB at 256
+  bytes, 17 KB ids paused creates under the default memory budget after about
+  1,800 Flows, and 64 KB ids timed out claims. Flows stored with longer ids
+  keep working, and every other command still takes their ids.
+
+- Reconciling a shard's LMDB projection from its keydir is about twice as
+  fast. Each commit took the state rows of one 64-row keydir page, about 11
+  Flows, since a Flow owns several keydir rows; and each commit read every
+  raft frame its Flows came from, so in hash order one 500-Flow
+  FLOW.CREATE_MANY frame was read again for almost every Flow in it. State
+  rows are now collected into a window of up to 4,096 rows (8 MiB), sorted
+  by source location and committed 64 at a time. With 100k Flows on one
+  shard, the reconcile after a burst took 104 s instead of 238 s.
+
+- After a burst of Flow writes that filled the LMDB writer's queue, the
+  writer replays the shard's keydir once instead of once per batch of
+  notifications. Every refused batch marks the shard dirty and notifies the
+  writer, and those notifications queue up behind the replay. Each one then
+  set the dirty flag again, even though the replay had already covered it
+  and cleared its marker, so the writer replayed the whole shard again.
+  With 30k Flows created on one shard and the queue capped at 20k ops, the
+  writer replayed the shard three times and drained after 189 s; it now
+  replays once and drains after 62 s. A notification whose marker is gone
+  is now ignored.
+
+- Query index backfill projects 256 records per LMDB commit instead of 64.
+  A commit costs about 10 ms plus about 0.12 ms per record, so 64-record
+  pages spent most of their write time on the commit itself. Over 100k
+  existing Flows on one shard, backfill took 32 s instead of 43 s, and the
+  five built-in indexes went from building to active in 60 s instead of
+  70 s.
+
+- A query index build no longer stalls on Flows with long ids. After
+  projecting a page, the build re-reads its records from primary storage in
+  one shard read, which takes at most 1 MiB of keys, so a page whose state
+  keys added up to more (64 Flows with ids of about 17 KB) failed with `ERR
+  invalid shard batch read request` and was retried forever. The page is
+  now verified in as many reads as those limits need.
+
+- A burst of Flow writes no longer leaves Flows out of the LMDB projection
+  until the node restarts. When the LMDB writer's queue was full, the Raft
+  apply path marked the shard's mirror degraded and dropped the projection,
+  and nothing repaired it: after 100k FLOW.CREATE_MANY flows in 500-flow
+  batches on one shard, 11-13k flows (whole batches) had no query row,
+  catalog entry or index entries, reads that check the mirror answered `ERR
+  flow LMDB mirror degraded`, and query index builds completed without
+  them. The apply path now also marks the shard's projection dirty, so the
+  writer reconciles it from the keydir once it catches up, which clears the
+  degraded flag. In that run, all 100k flows were projected after the
+  writer drained.
+
+- An index build step now takes pages for up to 50 ms
+  (`step_budget_ms`) before it checkpoints and pauses, instead of one page
+  per step: each step pays a journal fsync and a 10 ms pause, which were
+  most of a build's time. A step ends early where the registry needs a
+  checkpoint of its own (a new phase or definition), and a page that fails
+  after others succeeded ends the step at the last good page. Retirement and
+  staging cleanup work the same way. Over 100k existing Flows on one shard,
+  the built-in indexes went from building to active in 65 s instead of
+  140 s.
+
+- Query indexes build over existing Flows about 15 times faster. Each build
+  step paid an LMDB commit, a journaled checkpoint and a 10 ms pause for a
+  page of 8 records (3 in the first validation pass), because pages were
+  sized as if every record were 1 MiB with 128 index entries per definition.
+  Pages now hold up to 256 records (64 while projecting) within the same
+  8 MiB budget, counted on the bytes actually read, and a page that does not
+  fit is retried at half the size. Over 20k existing Flows, the five built-in
+  indexes went from building to active in 30 s instead of 470 s. Retiring an
+  index deletes up to 256 rows per step instead of 8.
+
+- The Flow LMDB writer catches up after a burst about three times faster and
+  holds less memory while it does. Reading a spilled apply-projection row
+  decoded its command's whole batch, and the writer read a backlog key by
+  key, so a 500-flow FLOW.CREATE_MANY batch was decoded about 1,500 times;
+  each writer pass now decodes a batch once. After 100k flows created in
+  500-flow batches, the backlog drained in 39 s instead of 114 s.
+
+- Apply-projection cache spills write whole Raft indexes in chunks of up to
+  16,384 rows (`:waraft_apply_projection_spill_chunk_entries`) instead of
+  copying half the cache at once: the spill task peaked at about 10 MB
+  instead of 64-76 MB in the same burst.
+
+- `bench/flow_memory_bench.exs` measures Flow memory per flow and the peaks
+  of create, claim and complete.
+
+## 0.12.17 - 2026-11-01
+
+- A node that lost a Bloom, Cuckoo, Count-Min or Top-K key's file now copies
+  it back from a replica that still has it (`Ferricstore.ProbRepair`), when a
+  command finds it missing and at startup. The repair is one replicated
+  entry: each replica that has the file copies it aside as of that entry, and
+  the node that lost it installs such a copy as it applies the same entry, so
+  no write is missed or counted twice. Only node-local files change; it needs
+  cluster feature level 12. The write error for such a key now reads `ERR
+  <type> file is missing on this node; it is copied back from a replica that
+  has it`.
+
+- New commands: SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARDCHANNELS and
+  PUBSUB SHARDNUMSUB. Shard channels are their own namespace, as in Redis 7:
+  PUBLISH, PSUBSCRIBE patterns, PUBSUB CHANNELS and NUMSUB never meet them,
+  and SSUBSCRIBE acknowledgements count shard channels only. A shard message
+  is pushed as a `PUBSUB_MESSAGE` event of kind `smessage`. Every node
+  delivers it, as for PUBLISH, since FerricStore clients may subscribe on any
+  node; a member on an older release drops relayed shard messages, and has
+  no shard subscribers to give them to.
+
+- A Bloom, Cuckoo, Count-Min or Top-K key whose file one node lost (a disk
+  fault, a file removed by hand) stopped that node's apply for the whole
+  shard at the key's next write, and the node then refused to start the
+  shard: replay hit the same write again. The key is now damaged on that node
+  only: its writes and reads there answer `ERR ... file is missing on this
+  node`, RENAME and COPY carry the damage, the shard keeps applying and
+  starts, and DEL (or a snapshot install) heals it. `FERRICSTORE.DOCTOR CHECK
+  SCOPE PROB_FILES` lists damaged keys. The file is never rebuilt empty,
+  which would silently forget its members.
+
+- New command: LATENCY (LATEST, HISTORY, RESET, GRAPH, DOCTOR, HISTOGRAM,
+  HELP), with the `latency-monitor-threshold` (milliseconds, 0 = off) and
+  `latency-tracking` (default `no`, unlike Redis, so commands do not pay for
+  it) CONFIG parameters.
+
+- New ACL subcommands: ACL CAT, GENPASS, LOG and DRYRUN, as Redis answers
+  them. ACL LOG keeps this node's latest 128 ACL denials and failed AUTHs
+  (always on, unlike the audit log), counting repeats within 60 seconds on
+  one entry.
+
+- New commands: BF.INSERT, CF.INSERT and CF.INSERTNX, as RedisBloom answers
+  them: a missing filter is created with CAPACITY (and ERROR) or, under
+  NOCREATE, refused with `ERR not found`; a full cuckoo filter answers -1 for
+  the items it could not take.
+
+- New commands: BITFIELD and BITFIELD_RO (GET, SET, INCRBY, OVERFLOW
+  WRAP/SAT/FAIL on i1..i64 and u1..u63 fields), as Redis answers them.
+  BITFIELD's writes read and write the string in one compound entry from
+  cluster feature level 12, and are refused below it.
+
+- New commands: SORT and SORT_RO, with BY, LIMIT, GET, ASC/DESC, ALPHA and
+  (SORT) STORE, as Redis in cluster mode answers them: BY and GET patterns
+  must name keys in the sorted key's slot, and need read access to every key.
+  STORE needs cluster feature level 12, where it runs as one-command
+  transaction; inside MULTI both need level 12.
+
+- New command: LCS, the longest common subsequence of two strings, with LEN,
+  IDX, MINMATCHLEN and WITHMATCHLEN as Redis answers them. Strings whose
+  lengths multiply past 16,777,216 are refused. Inside MULTI it needs cluster
+  feature level 12.
+
+- New command: LMPOP, the non-blocking BLMPOP. Of several keys it picks the
+  first with elements where the pops apply (one-command transaction, from
+  cluster feature level 12); inside MULTI it needs level 12.
+
+- New commands: HEXPIREAT and HPEXPIREAT set hash field expiries at a Unix
+  time (with NX, XX, GT or LT, as HEXPIRE), and HPEXPIRETIME answers them in
+  milliseconds. Inside MULTI they need cluster feature level 12.
+
+- New commands: HMSET (HSET answering `OK`, for older clients), TOUCH and
+  TIME. Inside MULTI, HMSET and TOUCH need cluster feature level 12, as older
+  releases do not have them; TIME is not taken there.
+
+- EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT and PERSIST on a hash, list, set,
+  sorted set or stream, and EXPIRE with NX, XX, GT or LT on any key, ran as
+  one-command transactions, whose journal cost 20-40 ms on macOS even for a
+  one-field hash (0.4 ms on a string). From feature level 12 they run as one
+  compound command entry: EXPIRE on a hash fell from 20 to 0.3 ms, on a list
+  from 23 to 0.4 ms. The entry keeps level 11's bounds (100,000 members,
+  64 MiB) and checks them before reading a member's value. Upgrading: raise
+  the cluster to level 12 once every node runs this release.
+
+- LINDEX, LSET and LRANGE in the middle of a list stepped through the
+  member catalog one search at a time to reach the position. They now read
+  it in chunks: on 20,000 elements LINDEX fell from 8.3 to 2.3 ms, LSET from
+  9.3 to 3.5 ms and LRANGE from 8.3 to 2.5 ms. SRANDMEMBER and HRANDFIELD
+  read their picked position the same way. Like Redis, a middle position
+  still costs one step per element before it.
+
+- Stream consumer groups had no way to inspect or recover pending entries:
+  a consumer that stopped held its entries for good. XPENDING (summary and
+  range forms, IDLE), XINFO GROUPS and XINFO CONSUMERS now read a group's
+  pending entries and consumers, and XCLAIM (IDLE, TIME, RETRYCOUNT, FORCE,
+  JUSTID, LASTID), XAUTOCLAIM, XGROUP DESTROY, CREATECONSUMER, DELCONSUMER
+  and SETID, and XSETID change them, as Redis 7 answers them. The writes
+  are replicated stream operations older releases do not have, so they run
+  from feature level 11. A pending entry claimed again keeps its delivery
+  count. XGROUP and XSETID fire Redis's keyspace events (XGROUP CREATE fired
+  none), and unknown XGROUP and XINFO subcommands answer as Redis does.
+  Like the other stream commands they are refused inside MULTI.
+
+- SRANDMEMBER, HRANDFIELD and ZRANDMEMBER read every member to pick one.
+  On the instance they now take the collection's count and read the picked
+  position: on 20,000 members SRANDMEMBER fell from 25.9 to 4.9 ms,
+  HRANDFIELD from 24.5 to 4.2 ms, and ZRANDMEMBER from 3.3 ms to 83 us
+  (a sorted set stored as a tree answers a position in O(log N)); with a
+  count of up to 8, ZRANDMEMBER fell from 3.1 ms to 0.23 ms. A count on a
+  set or hash still reads the collection once, as each position walks a
+  quarter of it on average.
+
+- A transaction's writes woke no blocked client. An LPUSH, RPUSH, LPUSHX,
+  RPUSHX or LMOVE inside MULTI left a BLPOP, BRPOP, BLMOVE or BLMPOP waiting
+  for that list, and from feature level 10, where ZUNIONSTORE, ZINTERSTORE,
+  ZDIFFSTORE and ZRANGESTORE run as one-command transactions, they no longer
+  woke BZPOPMIN, BZPOPMAX or BZMPOP (0.12.16). A transaction now wakes the
+  waiters of what it pushed or added once it is published, on every node, as
+  a single write does.
+- Upgrading: raise the cluster to feature level 11 once every node runs this
+  release. One replicated entry applies at most 4,096 members by default
+  (`:compound_member_apply_budget`) and reads at most 8 MiB, and commands
+  whose members come from stored data were refused past that: RENAME,
+  RENAMENX and COPY of a larger hash, list, set or sorted set, EXPIRE,
+  PEXPIRE, EXPIREAT, PEXPIREAT and PERSIST on one (a TTL is kept on every
+  member), ZREMRANGEBY* removing more, and the STORE forms writing more.
+  From level 11 they apply with the largest bounds, 100,000 members and
+  64 MiB, and past those answer `ERR too many members in one command (the
+  limit is 100000)` instead of an internal reason. SUNIONSTORE, SINTERSTORE
+  and SDIFFSTORE also run as one-command transactions there, so the shard
+  computes them from what it has applied.
+- DEL, UNLINK and SET over a hash, list, set or sorted set of more than
+  4,096 members were refused (`compound_delete_budget_exceeded`): a large
+  collection could be neither deleted nor overwritten. From feature level 11
+  they remove every member, a page of the member bound at a time, in one
+  replicated entry, whatever the size.
+
+- SPOP on the instance took a set's first members in order whenever its
+  members shared a prefix (`m1`..`m200`: always `m1`), not random ones. The
+  pick read a hash of the entry's Raft index as a member name, which such
+  members all sort after or before. From feature level 11 it draws distinct
+  ranks from that index, so members are picked evenly and every replica
+  still removes the same ones. Finding a drawn rank steps through the set's
+  member index up to it, so a pop grows with the set's size.
+
+## 0.12.16 - 2026-10-31
+
+- ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD and
+  ZRANGESTORE, as Redis answers them (WEIGHTS, AGGREGATE, WITHSCORES, LIMIT;
+  sets count as sorted sets of score 1), with `FerricStore.zunion/2`,
+  `zinter/2`, `zdiff/2`, `zunionstore/3`, `zinterstore/3`, `zdiffstore/2`,
+  `zintercard/2` and `zrangestore/5`. They read and write sorted sets stored
+  as trees (level 9). A score past the largest double is refused, as ZINCRBY
+  refuses one.
+- ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZREMRANGEBYRANK, ZREMRANGEBYSCORE,
+  ZREMRANGEBYLEX and ZMPOP, as Redis answers them, with
+  `FerricStore.zrangebylex/4`, `zrevrangebylex/4`, `zlexcount/3`,
+  `zremrangebyrank/3`, `zremrangebyscore/3`, `zremrangebylex/3` and `zmpop/3`.
+  They work on sorted sets stored as trees (level 9).
+- BZPOPMIN, BZPOPMAX and BZMPOP over native TCP and the transport gateway:
+  they pop at once from the first sorted set with members, or wait until a
+  write gives one members. Every node's state machine (and WARaft's
+  projection) wakes the waiters on its node when it applies a sorted-set
+  member write, as list pushes do, so a waiter on any node is served.
+- Upgrading: feature level 10 lets MULTI queue these commands, which older
+  releases do not have, and runs the ones that write (the STORE forms,
+  ZRANGESTORE, ZREMRANGEBY* and ZMPOP) as one-command transactions, so the
+  shard decides from what it has applied. Below it they read on the node the
+  client is connected to, which may lag the latest write. Raise to 10 once
+  every node runs this release.
+- Reads of a sorted set stored as a tree (feature level 9) decoded every page
+  they touched into separate keys and values to look at one entry. They now
+  search each page in place. On Linux, ZSCORE fell from 23 to 15 µs and ZRANK
+  from 42 to 18 µs on a 5,000-member set.
+- On macOS, opening a file without following symlinks walked its path one
+  directory at a time, about 50 µs for a data file. On macOS 11 and later it
+  now takes two calls (`O_NOFOLLOW_ANY` below the first component), about
+  14 µs. Linux already did it in one call.
+- The Flow query index backfills and the policy catalog backfill read every
+  Flow of a shard, and each Flow they read from disk was cached again in
+  memory. A backfill therefore undid hibernation and memory pressure for the
+  whole shard. They now leave the records they read on disk. This was also
+  why `FlowHibernationClaimClusterTest` failed now and then.
+- `MEMORY USAGE` returned nil for a hash, list, set, sorted set or stream.
+  It now estimates one from its member count and its first members
+  (`SAMPLES`, default 5, 0 for all), as Redis does.
+
 ## 0.12.15 - 2026-10-27
 
 - Upgrading: raise the cluster to feature level 9 once every node runs this

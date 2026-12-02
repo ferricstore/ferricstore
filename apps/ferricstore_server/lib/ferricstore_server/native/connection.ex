@@ -62,6 +62,12 @@ defmodule FerricstoreServer.Native.Connection do
   @queued_behind_parked_lane "ERR native command cannot join the transaction behind parked work on its lane; EXEC will abort"
   @transaction_with_parked_work "ERR native MULTI cannot start while blocking commands or parked lane work are pending on this connection"
   @unordered_control_opcodes [0x0003, 0x0005, 0x0006, 0x0007, 0x0008, 0x000B, 0x000D, 0x000F]
+  # HELLO, PING, QUIT, GOAWAY, STARTUP and WINDOW_UPDATE open and keep a
+  # connection and do constant work on it alone, so they skip the server-wide
+  # execution budget. Lanes queue for execution slots under load, and a
+  # fail-fast slot for these frames would refuse every new connection for as
+  # long as the load lasts.
+  @connection_protocol_opcodes [0x0001, 0x0003, 0x0009, 0x000A, 0x000C, 0x000D]
 
   defstruct [
     :socket,
@@ -94,12 +100,15 @@ defmodule FerricstoreServer.Native.Connection do
     :preauth_max_frame_bytes,
     :frame_assembly_timeout_ms,
     :lane_barrier_timeout_ms,
+    :lane_idle_ms,
     :frame_assembly_deadline_ms,
     :chunk_assembly_deadline_ms,
     :inbound_buffer_token,
     compression: :none,
     buffer: %FrameBuffer{},
     lanes: %{},
+    lane_idle_at: %{},
+    lane_reap_timer: nil,
     chunk_buffers: %{},
     pending_chunk_bytes: 0,
     pending_chunk_metadata_bytes: 0,
@@ -129,6 +138,7 @@ defmodule FerricstoreServer.Native.Connection do
     sandbox_namespace: nil,
     pubsub_channels: nil,
     pubsub_patterns: nil,
+    pubsub_shard_channels: nil,
     pubsub_subscription_bytes: 0,
     pubsub_subscription_token: nil,
     max_pubsub_subscription_bytes: 16 * 1024 * 1024,
@@ -276,6 +286,7 @@ defmodule FerricstoreServer.Native.Connection do
               preauth_max_frame_bytes: preauth_max_frame_bytes,
               frame_assembly_timeout_ms: frame_assembly_timeout_ms,
               lane_barrier_timeout_ms: lane_barrier_timeout_ms(),
+              lane_idle_ms: Application.get_env(:ferricstore, :native_lane_idle_ms, 5_000),
               multi_queue_byte_limit: min(max_frame_bytes * 2, 32 * 1024 * 1024),
               watch_key_byte_limit: min(max_frame_bytes, 16 * 1024 * 1024),
               max_pubsub_subscription_bytes:
@@ -438,6 +449,11 @@ defmodule FerricstoreServer.Native.Connection do
         cleanup_connection(state)
         transport.close(socket)
 
+      :native_reap_idle_lanes ->
+        state = %{state | lane_reap_timer: nil}
+        state = reap_idle_lanes(state, state.lane_idle_ms)
+        loop(schedule_lane_reap(state))
+
       {:native_goaway, payload} ->
         native_send(state, Responses.encode_event(state, @op_goaway, payload), :event)
         loop(state)
@@ -476,6 +492,12 @@ defmodule FerricstoreServer.Native.Connection do
         send_pubsub_events(state, event)
 
       {:pubsub_pmessage, _pattern, _channel, _message} = event ->
+        send_pubsub_events(state, event)
+
+      {:pubsub_smessage, _channel, _message, %OutboundBudget{}} = event ->
+        send_pubsub_events(state, event)
+
+      {:pubsub_smessage, _channel, _message} = event ->
         send_pubsub_events(state, event)
 
       {:native_blocking_done, _meta, _pid} = message ->
@@ -1312,23 +1334,20 @@ defmodule FerricstoreServer.Native.Connection do
   end
 
   defp execute_control_frame(frame, state) do
+    if opcode(frame) in @connection_protocol_opcodes do
+      run_control_frame(frame, state)
+    else
+      execute_governed_control_frame(frame, state)
+    end
+  end
+
+  defp execute_governed_control_frame(frame, state) do
     budget = state.resource_budget
 
     case ResourceBudget.acquire(budget, :executions, self(), 1) do
       {:ok, token} ->
         try do
-          case Codec.decode_body(opcode(frame), flags(frame), body(frame)) do
-            {:ok, payload} ->
-              Commands.mark_command_seen(state)
-              previous_state = state
-              {status, value, state} = Commands.execute(opcode(frame), payload, state)
-              :ok = Session.refresh_pubsub_delivery_capability(previous_state, state)
-              state = refresh_command_state_and_lanes(state)
-              {:reply, maybe_encode_response(frame, state, status, value), state}
-
-            {:error, reason} ->
-              {:reply, maybe_encode_response(frame, state, :bad_request, reason), state}
-          end
+          run_control_frame(frame, state)
         after
           ResourceBudget.release_async(budget, token)
         end
@@ -1346,6 +1365,21 @@ defmodule FerricstoreServer.Native.Connection do
         {:reply,
          maybe_encode_response(frame, state, :busy, "ERR native resource budget unavailable"),
          state}
+    end
+  end
+
+  defp run_control_frame(frame, state) do
+    case Codec.decode_body(opcode(frame), flags(frame), body(frame)) do
+      {:ok, payload} ->
+        Commands.mark_command_seen(state)
+        previous_state = state
+        {status, value, state} = Commands.execute(opcode(frame), payload, state)
+        :ok = Session.refresh_pubsub_delivery_capability(previous_state, state)
+        state = refresh_command_state_and_lanes(state)
+        {:reply, maybe_encode_response(frame, state, status, value), state}
+
+      {:error, reason} ->
+        {:reply, maybe_encode_response(frame, state, :bad_request, reason), state}
     end
   end
 
@@ -1614,7 +1648,7 @@ defmodule FerricstoreServer.Native.Connection do
           end
         end
 
-      {:error, reason} ->
+      {:error, reason, state} ->
         dispatch_ordered_error(
           frame,
           rest,
@@ -1896,6 +1930,10 @@ defmodule FerricstoreServer.Native.Connection do
         # Decoding resumes after the barrier; replay the trigger then.
         wait.(%{state | barrier_decode_continue: true})
 
+      :native_reap_idle_lanes ->
+        # Lanes are not stopped during a barrier; check again later.
+        wait.(schedule_lane_reap(%{state | lane_reap_timer: nil}))
+
       {:native_goaway, payload} ->
         native_send(state, Responses.encode_event(state, @op_goaway, payload), :event)
         wait.(state)
@@ -1914,7 +1952,7 @@ defmodule FerricstoreServer.Native.Connection do
         maybe_send_event(state, "FLOW_WAKE", Commands.flow_wake_event_payload(state))
         wait.(state)
 
-      event when elem(event, 0) in [:pubsub_message, :pubsub_pmessage] ->
+      event when elem(event, 0) in [:pubsub_message, :pubsub_pmessage, :pubsub_smessage] ->
         # Pubsub is not ordered with any lane; deliver it now, coalesced as in
         # the main loop. A non-pubsub message ends the batch and is handled next.
         case deliver_pubsub_events(state, event) do
@@ -2722,33 +2760,103 @@ defmodule FerricstoreServer.Native.Connection do
            "message" => "ERR native max lanes per connection exceeded",
            "scope" => "connection",
            "retry_after_ms" => 10
-         }}
+         }, state}
 
       :error ->
-        case Lane.start_link(self(), lane_id, state.command_state) do
-          {:ok, pid} ->
-            state = %{state | lanes: Map.put(state.lanes, lane_id, pid)}
-            {:ok, pid, remember_connection_state(state)}
-
-          {:error, {:limit, :lanes}} ->
-            {:error,
-             %{
-               "code" => "global_lane_limit_exceeded",
-               "message" => "ERR native global lane limit exceeded",
-               "scope" => "server",
-               "retry_after_ms" => 10
-             }}
-
-          {:error, _reason} ->
-            {:error,
-             %{
-               "code" => "resource_budget_unavailable",
-               "message" => "ERR native resource budget unavailable",
-               "scope" => "server",
-               "retry_after_ms" => 10
-             }}
-        end
+        start_lane(state, lane_id, :reap_idle_on_limit)
     end
+  end
+
+  # When the server-wide lane budget is full, this connection's own idle lanes
+  # are stopped to make room before the new lane is refused.
+  defp start_lane(state, lane_id, retry) do
+    case Lane.start_link(self(), lane_id, state.command_state) do
+      {:ok, pid} ->
+        state = %{state | lanes: Map.put(state.lanes, lane_id, pid)}
+        {:ok, pid, remember_connection_state(state)}
+
+      {:error, {:limit, :lanes}} ->
+        reaped = reap_idle_lanes(state, 0)
+
+        if retry == :reap_idle_on_limit and map_size(reaped.lanes) < map_size(state.lanes) do
+          start_lane(reaped, lane_id, :no_retry)
+        else
+          {:error,
+           %{
+             "code" => "global_lane_limit_exceeded",
+             "message" => "ERR native global lane limit exceeded",
+             "scope" => "server",
+             "retry_after_ms" => 10
+           }, reaped}
+        end
+
+      {:error, _reason} ->
+        {:error,
+         %{
+           "code" => "resource_budget_unavailable",
+           "message" => "ERR native resource budget unavailable",
+           "scope" => "server",
+           "retry_after_ms" => 10
+         }, state}
+    end
+  end
+
+  # A lane with nothing in flight, queued, deferred or blocked holds only its
+  # process and its server-wide lane slot; its next frame starts a new lane.
+  defp mark_lane_idle(%{lane_idle_ms: idle_ms} = state, lane_id)
+       when is_integer(idle_ms) and is_map_key(state.lanes, lane_id) do
+    state = %{
+      state
+      | lane_idle_at: Map.put(state.lane_idle_at, lane_id, System.monotonic_time(:millisecond))
+    }
+
+    schedule_lane_reap(state)
+  end
+
+  defp mark_lane_idle(state, _lane_id), do: state
+
+  defp schedule_lane_reap(%{lane_reap_timer: nil, lane_idle_ms: idle_ms} = state)
+       when is_integer(idle_ms) and map_size(state.lane_idle_at) > 0 do
+    %{state | lane_reap_timer: Process.send_after(self(), :native_reap_idle_lanes, idle_ms)}
+  end
+
+  defp schedule_lane_reap(state), do: state
+
+  defp reap_idle_lanes(%{multi_state: :none} = state, min_idle_ms) do
+    now = System.monotonic_time(:millisecond)
+
+    {lanes, idle_at} =
+      Enum.reduce(state.lane_idle_at, {state.lanes, state.lane_idle_at}, fn
+        {lane_id, idle_since}, {lanes, idle_at} ->
+          cond do
+            not idle_lane?(state, lane_id) ->
+              {lanes, Map.delete(idle_at, lane_id)}
+
+            now - idle_since >= min_idle_ms ->
+              Lane.retire(Map.fetch!(lanes, lane_id))
+              {Map.delete(lanes, lane_id), Map.delete(idle_at, lane_id)}
+
+            true ->
+              {lanes, idle_at}
+          end
+      end)
+
+    if map_size(lanes) == map_size(state.lanes) do
+      %{state | lane_idle_at: idle_at}
+    else
+      remember_connection_state(%{state | lanes: lanes, lane_idle_at: idle_at})
+    end
+  end
+
+  defp reap_idle_lanes(state, _min_idle_ms), do: state
+
+  defp idle_lane?(state, lane_id) do
+    is_map_key(state.lanes, lane_id) and
+      not is_map_key(state.lane_inflight, lane_id) and
+      not is_map_key(state.deferred_lane_inflight, lane_id) and
+      not is_map_key(state.lane_queued_request_bytes, lane_id) and
+      not is_map_key(state.blocked_lane_counts, lane_id) and
+      not is_map_key(state.deferred_frames, lane_id)
   end
 
   defp refresh_command_state_and_lanes(state) do
@@ -2803,6 +2911,7 @@ defmodule FerricstoreServer.Native.Connection do
       sandbox_namespace: state.sandbox_namespace,
       pubsub_channels: state.pubsub_channels,
       pubsub_patterns: state.pubsub_patterns,
+      pubsub_shard_channels: state.pubsub_shard_channels,
       pubsub_subscription_bytes: state.pubsub_subscription_bytes,
       pubsub_subscription_token: state.pubsub_subscription_token,
       max_pubsub_subscription_bytes: state.max_pubsub_subscription_bytes,
@@ -2880,7 +2989,10 @@ defmodule FerricstoreServer.Native.Connection do
         lane_inflight: lane_inflight
     }
 
-    state = if lane_count == 0, do: mark_deferred_release_due(state, lane_id), else: state
+    state =
+      if lane_count == 0,
+        do: state |> mark_deferred_release_due(lane_id) |> mark_lane_idle(lane_id),
+        else: state
 
     release_queued_request_bytes(state, lane_id, request_bytes)
   end
@@ -3075,9 +3187,17 @@ defmodule FerricstoreServer.Native.Connection do
   defp pubsub_event_descriptor({:pubsub_pmessage, pattern, channel, message, _lease}),
     do: {:pmessage, pattern, channel, message}
 
+  defp pubsub_event_descriptor({:pubsub_smessage, channel, message}),
+    do: {:smessage, channel, message}
+
+  defp pubsub_event_descriptor({:pubsub_smessage, channel, message, _lease}),
+    do: {:smessage, channel, message}
+
   defp pubsub_event_lease({:pubsub_message, _channel, _message, lease}), do: lease
 
   defp pubsub_event_lease({:pubsub_pmessage, _pattern, _channel, _message, lease}), do: lease
+
+  defp pubsub_event_lease({:pubsub_smessage, _channel, _message, lease}), do: lease
 
   defp pubsub_event_lease(_unbudgeted), do: nil
 
@@ -3091,6 +3211,7 @@ defmodule FerricstoreServer.Native.Connection do
     Enum.flat_map(events, fn
       {:pubsub_message, _channel, _message, %OutboundBudget{} = lease} -> [lease]
       {:pubsub_pmessage, _pattern, _channel, _message, %OutboundBudget{} = lease} -> [lease]
+      {:pubsub_smessage, _channel, _message, %OutboundBudget{} = lease} -> [lease]
       _unbudgeted -> []
     end)
   end

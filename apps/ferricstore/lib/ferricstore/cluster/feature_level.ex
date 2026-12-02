@@ -94,7 +94,30 @@ defmodule Ferricstore.Cluster.FeatureLevel do
   #    the entry that crosses the threshold, writes its members to the tree
   #    with the entry's Raft position, and drops them from the keydir. Older
   #    releases keep members in the keydir and cannot read the tree.
-  @supported 9
+  # 10: MULTI queues ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE,
+  #     ZDIFFSTORE, ZINTERCARD, ZRANGESTORE, ZRANGEBYLEX, ZREVRANGEBYLEX,
+  #     ZLEXCOUNT, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX and ZMPOP
+  #     (`Ferricstore.Transaction.ReplicaCompat`), which older releases do not
+  #     have; and the ones that write run as one-command transactions, so the
+  #     shard decides what to write where it writes it
+  #     (`Ferricstore.Commands.SortedSet.Algebra`, `SortedSet.RangeCommands`).
+  # 11: an entry holding one command whose members come from stored data
+  #     (RENAME, RENAMENX, COPY, the STORE forms, ZREMRANGEBY*, EXPIRE and
+  #     PERSIST) applies with the largest member and byte bounds
+  #     (`Ferricstore.Raft.ApplyContext.bulk/1`) instead of the configured
+  #     ones, so it works on collections past them; and a collection delete
+  #     (DEL, UNLINK, SET over it) removes every member a page of the member
+  #     bound at a time. Older releases refuse the same entries. SPOP draws
+  #     distinct ranks from the entry's Raft index (`spop_select/5`), where
+  #     older releases read a hash of it as a member name and pop different
+  #     members. XCLAIM, XAUTOCLAIM, XSETID and the XGROUP subcommands other
+  #     than CREATE are stream operations (`Stream.GroupWrites`) older
+  #     releases do not apply.
+  # 12: `:compound_command` runs PEXPIREAT (with or without EXPIRE's flags)
+  #     and PERSIST, with the bulk bounds, so EXPIRE on a collection and
+  #     EXPIRE with a flag change the TTL without a one-command transaction
+  #     (`Ferricstore.Commands.Expiry`). Older releases refuse the entry.
+  @supported 12
   @prefix ServerCatalog.root_prefix() <> "feature-level:"
   @marker "1"
   @probe_timeout_ms 5_000

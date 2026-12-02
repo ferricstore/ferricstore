@@ -305,6 +305,60 @@ defmodule Ferricstore.Store.ZSetTreeIntegrationTest do
 
   # A tree write inside MULTI lands at once; when the transaction then fails,
   # each tree it wrote is cut back to before its first write.
+  test "set algebra reads tree-encoded sets and stores large results as trees", %{ctx: ctx} do
+    raise_to_9!(ctx)
+    big = Enum.flat_map(1..40, fn i -> ["#{i}", "m#{String.pad_leading("#{i}", 3, "0")}"] end)
+    assert 40 = cmd(ctx, "ZADD", ["{t}a" | big])
+    assert 2 = cmd(ctx, "ZADD", ["{t}b", "100", "m001", "100", "x"])
+    assert [_file] = tree_files(ctx, "{t}a")
+
+    assert 41 = cmd(ctx, "ZUNIONSTORE", ["{t}u", "2", "{t}a", "{t}b"])
+    assert [_file] = tree_files(ctx, "{t}u")
+    assert [] = member_rows(ctx, "{t}u")
+    assert 41 = cmd(ctx, "ZCARD", ["{t}u"])
+    assert ["x", "100", "m001", "101"] = cmd(ctx, "ZRANGE", ["{t}u", "-2", "-1", "WITHSCORES"])
+
+    assert 1 = cmd(ctx, "ZINTERSTORE", ["{t}i", "2", "{t}a", "{t}b"])
+    assert ["m001", "101"] = cmd(ctx, "ZRANGE", ["{t}i", "0", "-1", "WITHSCORES"])
+    assert 39 = cmd(ctx, "ZDIFFSTORE", ["{t}d", "2", "{t}a", "{t}b"])
+    assert 0 = cmd(ctx, "ZRANK", ["{t}d", "m002"])
+    assert 2 = cmd(ctx, "ZINTERCARD", ["2", "{t}u", "{t}b"])
+
+    assert 20 = cmd(ctx, "ZRANGESTORE", ["{t}r", "{t}a", "10", "29"])
+    assert [_file] = tree_files(ctx, "{t}r")
+
+    assert ["m011", "m030"] =
+             [cmd(ctx, "ZRANGE", ["{t}r", "0", "0"]), cmd(ctx, "ZRANGE", ["{t}r", "-1", "-1"])]
+             |> List.flatten()
+
+    # A small result replaces a tree-encoded destination, and a source can be
+    # the destination.
+    assert 2 = cmd(ctx, "ZUNIONSTORE", ["{t}u", "1", "{t}b"])
+    assert ["m001", "100", "x", "100"] = cmd(ctx, "ZRANGE", ["{t}u", "0", "-1", "WITHSCORES"])
+    assert 41 = cmd(ctx, "ZUNIONSTORE", ["{t}a", "2", "{t}a", "{t}b"])
+    assert 41 = cmd(ctx, "ZCARD", ["{t}a"])
+    assert 40 = cmd(ctx, "ZRANK", ["{t}a", "m001"])
+  end
+
+  test "lex reads, range removals and ZMPOP work on a tree-encoded set", %{ctx: ctx} do
+    raise_to_9!(ctx)
+    pairs = Enum.flat_map(1..40, fn i -> ["0", "m#{String.pad_leading("#{i}", 3, "0")}"] end)
+    assert 40 = cmd(ctx, "ZADD", ["{r}z" | pairs])
+    assert [_file] = tree_files(ctx, "{r}z")
+
+    assert ["m010", "m011", "m012"] = cmd(ctx, "ZRANGEBYLEX", ["{r}z", "[m010", "[m012"])
+    assert ["m040", "m039"] = cmd(ctx, "ZREVRANGEBYLEX", ["{r}z", "+", "-", "LIMIT", "0", "2"])
+    assert 11 = cmd(ctx, "ZLEXCOUNT", ["{r}z", "[m030", "+"])
+
+    assert 10 = cmd(ctx, "ZREMRANGEBYLEX", ["{r}z", "[m031", "+"])
+    assert 5 = cmd(ctx, "ZREMRANGEBYRANK", ["{r}z", "0", "4"])
+    assert 25 = cmd(ctx, "ZCARD", ["{r}z"])
+    assert ["m006"] = cmd(ctx, "ZRANGE", ["{r}z", "0", "0"])
+    assert ["{r}z", [["m006", "0"]]] = cmd(ctx, "ZMPOP", ["1", "{r}z", "MIN"])
+    assert 24 = cmd(ctx, "ZREMRANGEBYSCORE", ["{r}z", "-inf", "+inf"])
+    assert 0 = cmd(ctx, "EXISTS", ["{r}z"])
+  end
+
   test "a transaction that fails after writing a tree leaves the tree as it was", %{ctx: ctx} do
     raise_to_9!(ctx)
     key = "{rollback}"
@@ -420,6 +474,49 @@ defmodule Ferricstore.Store.ZSetTreeIntegrationTest do
     small = timing.(2_000)
     large = timing.(60_000)
     assert large < small * 3, "ZRANK median #{large} us at 60k vs #{small} us at 2k"
+  end
+
+  defmodule LocalInstance do
+    use FerricStore, shard_count: 4
+  end
+
+  # The cross-shard store of an instance without Raft refuses tree-encoded
+  # sets, so such an instance must never make one.
+  test "an instance without Raft keeps large sets out of trees and copies them across shards" do
+    root =
+      Path.join(System.tmp_dir!(), "ferricstore_zset_local_#{System.unique_integer([:positive])}")
+
+    on_exit(fn ->
+      LocalInstance.stop()
+      File.rm_rf(root)
+    end)
+
+    assert {:ok, _pid} =
+             LocalInstance.start_link(
+               data_dir: root,
+               shard_count: 4,
+               promotion_threshold: @threshold
+             )
+
+    local = FerricStore.Instance.get(LocalInstance)
+    refute Router.durable_context?(local)
+    raise_to_9!(local)
+
+    pairs = Enum.flat_map(1..40, fn i -> ["#{i}", "m#{i}"] end)
+    assert 40 = cmd(local, "ZADD", ["src" | pairs])
+    assert [] = tree_files(local, "src")
+    members = cmd(local, "ZRANGE", ["src", "0", "-1", "WITHSCORES"])
+
+    [copy, renamed] =
+      Stream.map(1..1_000, &"dst#{&1}")
+      |> Stream.filter(&(Router.shard_for(local, &1) != Router.shard_for(local, "src")))
+      |> Enum.take(2)
+
+    assert 1 = cmd(local, "COPY", ["src", copy])
+    assert :ok = cmd(local, "RENAME", ["src", renamed])
+    assert ^members = cmd(local, "ZRANGE", [copy, "0", "-1", "WITHSCORES"])
+    assert ^members = cmd(local, "ZRANGE", [renamed, "0", "-1", "WITHSCORES"])
+    assert 0 = cmd(local, "EXISTS", ["src"])
   end
 
   # Random commands over a small member space, so sets cross the threshold,

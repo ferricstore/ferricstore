@@ -12,6 +12,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
   @member_expiry_tag :"$ferricstore_compound_member_expiry_lookup"
   @stream_select_min_count 128
   @stream_select_batch_max 4096
+  @row_select_batch_max 1024
 
   @waraft_location_tags [:waraft_segment, :waraft_projection, :waraft_apply_projection]
 
@@ -710,6 +711,29 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   def keys_for_prefix(_table, _prefix, _limit), do: :unavailable
 
+  @doc false
+  # Up to `limit` keys under `prefix` after `cursor` (`:start` for the first),
+  # and where the next page starts, for work that goes through a collection in
+  # bounded steps. The table is ordered, so a cursor whose key was deleted in
+  # between still resumes after it.
+  @spec keys_for_prefix_page(table_ref(), binary(), :start | term(), pos_integer()) ::
+          {:ok, [binary()], :done | {:next, term()}} | :unavailable
+  def keys_for_prefix_page(table, prefix, cursor, limit)
+      when is_binary(prefix) and is_integer(limit) and limit > 0 do
+    case ready_table_ref(table) do
+      :undefined ->
+        :unavailable
+
+      tid ->
+        start = if cursor == :start, do: first_key(tid, prefix), else: :ets.next(tid, cursor)
+        scan_keys_page(tid, prefix, start, limit, nil, [])
+    end
+  rescue
+    ArgumentError -> :unavailable
+  end
+
+  def keys_for_prefix_page(_table, _prefix, _cursor, _limit), do: :unavailable
+
   @spec live_keys_for_prefix(table_ref(), map(), binary(), non_neg_integer()) ::
           {:ok, [binary()], non_neg_integer(), :complete | :more}
           | {:error, term()}
@@ -839,6 +863,61 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
     do: {:error, :invalid_member_slice}
 
   @doc false
+  @spec member_count(table_ref(), binary()) :: {:ok, non_neg_integer()} | :unavailable
+  def member_count(table, prefix) when is_binary(prefix) do
+    case ready_table_ref(table) do
+      :undefined -> :unavailable
+      tid -> {:ok, prefix_count(tid, prefix)}
+    end
+  rescue
+    ArgumentError -> :unavailable
+  end
+
+  def member_count(_table, _prefix), do: :unavailable
+
+  @doc false
+  # The members at `ranks` (sorted, distinct positions in term order under
+  # `prefix`, as `member_count/2` counts them). A rank whose member is not
+  # live takes the next live one, and a walk that runs out wraps once, so the
+  # result holds as many distinct live members as there are ranks while the
+  # collection has that many. Walks to the last rank: O(that rank).
+  @spec members_at_ranks(
+          table_ref(),
+          map(),
+          binary(),
+          [non_neg_integer()],
+          tuple(),
+          map() | MapSet.t()
+        ) :: {:ok, [binary()]} | {:error, term()} | :unavailable
+  def members_at_ranks(table, state, prefix, ranks, expiry_context, pending_values)
+      when is_binary(prefix) and is_list(ranks) and is_tuple(expiry_context) do
+    case ready_table_ref(table) do
+      :undefined ->
+        :unavailable
+
+      tid ->
+        walk = %{
+          table: tid,
+          state: state,
+          prefix: prefix,
+          expiry_context: ExpiryContext.normalize(expiry_context),
+          pending_values: pending_values
+        }
+
+        with {:ok, picked, deficit} <- walk_ranks(walk, first_key(tid, prefix), 0, ranks, 0, []),
+             {:ok, picked} <-
+               wrap_ranks(walk, first_key(tid, prefix), deficit, MapSet.new(picked), picked) do
+          {:ok, Enum.reverse(picked)}
+        end
+    end
+  rescue
+    ArgumentError -> :unavailable
+  end
+
+  def members_at_ranks(_table, _state, _prefix, _ranks, _expiry_context, _pending_values),
+    do: {:error, :invalid_member_ranks}
+
+  @doc false
   @spec row_slice(
           table_ref(),
           map(),
@@ -867,32 +946,9 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
           tail = max(total - start - requested, 0)
 
           if start <= tail do
-            case collect_row_slice(
-                   tid,
-                   keydir,
-                   prefix,
-                   first_key(tid, prefix),
-                   :forward,
-                   start,
-                   requested,
-                   expiry_context,
-                   []
-                 ) do
-              {:ok, rows} -> {:ok, Enum.reverse(rows)}
-              other -> other
-            end
+            collect_rows(tid, keydir, prefix, :forward, start, requested, expiry_context)
           else
-            collect_row_slice(
-              tid,
-              keydir,
-              prefix,
-              last_key(tid, prefix),
-              :backward,
-              tail,
-              requested,
-              expiry_context,
-              []
-            )
+            collect_rows(tid, keydir, prefix, :backward, tail, requested, expiry_context)
           end
         end
     end
@@ -1581,6 +1637,91 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp row_slice_next_lookup(table, key, :forward), do: :ets.next_lookup(table, key)
   defp row_slice_next_lookup(table, key, :backward), do: :ets.prev_lookup(table, key)
+
+  # Rows in collection order, `skip` live members in from `direction`'s end.
+  # The catalog is read in select chunks, so each member before the position
+  # costs one keydir lookup and no catalog search. Stream members are ID
+  # tuples after a sentinel key, so streams keep the stepped walk.
+  defp collect_rows(table, keydir, <<"X:", _rest::binary>> = prefix, :forward, skip, count, ctx) do
+    start = first_key(table, prefix)
+
+    with {:ok, rows} <-
+           collect_row_slice(table, keydir, prefix, start, :forward, skip, count, ctx, []),
+         do: {:ok, Enum.reverse(rows)}
+  end
+
+  defp collect_rows(table, keydir, <<"X:", _rest::binary>> = prefix, :backward, skip, count, ctx) do
+    start = last_key(table, prefix)
+    collect_row_slice(table, keydir, prefix, start, :backward, skip, count, ctx, [])
+  end
+
+  defp collect_rows(table, keydir, prefix, direction, skip, count, ctx) do
+    spec = [{{{prefix, :"$1"}, :"$2"}, [{:is_binary, :"$1"}], [:"$2"]}]
+    limit = min(skip + count, @row_select_batch_max)
+
+    selected =
+      case direction do
+        :forward -> :ets.select(table, spec, limit)
+        :backward -> :ets.select_reverse(table, spec, limit)
+      end
+
+    case collect_selected_rows(selected, direction, table, keydir, skip, count, ctx, []) do
+      {:ok, rows} when direction == :forward -> {:ok, Enum.reverse(rows)}
+      other -> other
+    end
+  end
+
+  defp collect_selected_rows(_selected, _direction, _table, _keydir, _skip, 0, _ctx, acc),
+    do: {:ok, acc}
+
+  defp collect_selected_rows(
+         :"$end_of_table",
+         _direction,
+         _table,
+         _keydir,
+         _skip,
+         _count,
+         _ctx,
+         acc
+       ),
+       do: {:ok, acc}
+
+  defp collect_selected_rows({[], continuation}, direction, table, keydir, skip, count, ctx, acc) do
+    continuation
+    |> continue_select(direction)
+    |> collect_selected_rows(direction, table, keydir, skip, count, ctx, acc)
+  end
+
+  defp collect_selected_rows(
+         {[compound_key | rest], continuation},
+         direction,
+         table,
+         keydir,
+         skip,
+         count,
+         ctx,
+         acc
+       ) do
+    next = {rest, continuation}
+
+    case keydir_member_row_status(%{keydir: keydir}, compound_key, ctx) do
+      {:live, _row} when skip > 0 ->
+        collect_selected_rows(next, direction, table, keydir, skip - 1, count, ctx, acc)
+
+      {:live, row} ->
+        collect_selected_rows(next, direction, table, keydir, 0, count - 1, ctx, [row | acc])
+
+      :stale ->
+        delete_stale_member(table, %{keydir: keydir}, compound_key, ctx)
+        collect_selected_rows(next, direction, table, keydir, skip, count, ctx, acc)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp continue_select(continuation, :forward), do: :ets.select(continuation)
+  defp continue_select(continuation, :backward), do: :ets.select_reverse(continuation)
 
   defp collect_row_slice(
          _table,
@@ -2379,6 +2520,103 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp do_scan_keys_bounded(_table, _prefix, _other_key, _remaining, acc),
     do: {:ok, Enum.reverse(acc)}
+
+  # `deficit` counts ranks reached whose member was not live: the next live
+  # member stands in for each.
+  defp walk_ranks(walk, {prefix, _member} = index_key, position, ranks, deficit, acc)
+       when prefix == walk.prefix and (ranks != [] or deficit > 0) do
+    {ranks, deficit} =
+      case ranks do
+        [^position | rest] -> {rest, deficit + 1}
+        _other -> {ranks, deficit}
+      end
+
+    next_key = :ets.next(walk.table, index_key)
+
+    if deficit > 0 do
+      case live_member_at(walk, index_key) do
+        {:ok, member} ->
+          walk_ranks(walk, next_key, position + 1, ranks, deficit - 1, [member | acc])
+
+        :not_live ->
+          walk_ranks(walk, next_key, position + 1, ranks, deficit, acc)
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      walk_ranks(walk, next_key, position + 1, ranks, deficit, acc)
+    end
+  end
+
+  defp walk_ranks(_walk, _end_or_other_key, _position, ranks, deficit, acc),
+    do: {:ok, acc, deficit + length(ranks)}
+
+  defp wrap_ranks(walk, {prefix, _member} = index_key, deficit, picked, acc)
+       when prefix == walk.prefix and deficit > 0 do
+    next_key = :ets.next(walk.table, index_key)
+
+    case live_member_at(walk, index_key) do
+      {:ok, member} ->
+        if MapSet.member?(picked, member) do
+          wrap_ranks(walk, next_key, deficit, picked, acc)
+        else
+          wrap_ranks(walk, next_key, deficit - 1, MapSet.put(picked, member), [member | acc])
+        end
+
+      :not_live ->
+        wrap_ranks(walk, next_key, deficit, picked, acc)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp wrap_ranks(_walk, _end_or_other_key, _deficit, _picked, acc), do: {:ok, acc}
+
+  defp live_member_at(walk, index_key) do
+    case :ets.lookup(walk.table, index_key) do
+      [{^index_key, compound_key}] ->
+        case indexed_member_status(
+               walk.state,
+               compound_key,
+               walk.expiry_context,
+               walk.pending_values
+             ) do
+          :live ->
+            {:ok, member_from_key(compound_key, walk.prefix)}
+
+          :pending_skip ->
+            :not_live
+
+          :stale ->
+            delete_stale_member(walk.table, walk.state, compound_key, walk.expiry_context)
+            :not_live
+
+          {:error, _reason} = error ->
+            error
+        end
+
+      _missing ->
+        :not_live
+    end
+  end
+
+  defp scan_keys_page(_table, prefix, {prefix, _member}, 0, last, acc),
+    do: {:ok, Enum.reverse(acc), {:next, last}}
+
+  defp scan_keys_page(table, prefix, {prefix, _member} = index_key, remaining, _last, acc) do
+    {remaining, acc} =
+      case :ets.lookup(table, index_key) do
+        [{^index_key, compound_key}] -> {remaining - 1, [compound_key | acc]}
+        _missing -> {remaining, acc}
+      end
+
+    scan_keys_page(table, prefix, :ets.next(table, index_key), remaining, index_key, acc)
+  end
+
+  defp scan_keys_page(_table, _prefix, _end_or_other_key, _remaining, _last, acc),
+    do: {:ok, Enum.reverse(acc), :done}
 
   defp do_live_keys_for_prefix(
          _table,

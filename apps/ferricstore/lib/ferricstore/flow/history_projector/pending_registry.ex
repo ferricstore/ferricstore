@@ -10,7 +10,7 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
 
   def reserve(projector, count) when is_atom(projector) do
     case lookup(projector) do
-      {:ok, counter, max_pending} -> reserve_counter(counter, count, max_pending)
+      {:ok, counter, max_pending, _owner} -> reserve_counter(counter, count, max_pending)
       :error -> {:error, :not_registered}
     end
   end
@@ -48,12 +48,40 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     _ -> :ok
   end
 
+  # Called by the projector itself, which owns the counter.
   def register(projector, counter, max_pending) when is_atom(projector) do
     @pending_registry
     |> ensure_pending_registry()
-    |> :ets.insert({projector, counter, max_pending})
+    |> :ets.insert({projector, counter, max_pending, self()})
 
     :ok
+  end
+
+  # An enqueuer that casts to `owner` reserves only on owner's own counter.
+  # So a projector killed outright, which leaves its registration behind,
+  # leaves a counter that counts exactly the history it took with it.
+  def reserve_owned(projector, owner, count) when is_atom(projector) and is_pid(owner) do
+    case lookup(projector) do
+      {:ok, counter, max_pending, ^owner} -> reserve_counter(counter, count, max_pending)
+      _missing_or_other_owner -> {:error, :not_registered}
+    end
+  end
+
+  # What a projector of this name left registered: one that stopped took its
+  # registration with it, one killed outright did not, and its counter holds
+  # the history it had not written. It stays until the next projector
+  # registers its own, so a successor that dies starting up leaves it to the
+  # one after.
+  def predecessor_held(projector) when is_atom(projector) do
+    case lookup(projector) do
+      {:ok, counter, _max_pending, owner} when owner != self() ->
+        {:ok, max(:atomics.get(counter, 1), 0)}
+
+      _none ->
+        :none
+    end
+  rescue
+    _ -> :none
   end
 
   def unregister(nil), do: :ok
@@ -114,6 +142,88 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     _ -> 0
   end
 
+  # How far the history log holds a projector's history: everything up to
+  # the index is appended and synced, though maybe not published yet. Only a
+  # successor that recovered, which publishes what the log holds, may count
+  # it as flushed. It names the shard data directory, so a projector of the
+  # same name started for another directory does not take it.
+  def mark_replay_range_logged(projector, shard_data_path, index)
+      when is_atom(projector) and is_binary(shard_data_path) and is_integer(index) and
+             index >= 0 do
+    table = ensure_replay_reservation_registry()
+    key = {:logged, projector}
+
+    case :ets.lookup(table, key) do
+      [{^key, ^shard_data_path, logged}] when is_integer(logged) and logged >= index -> :ok
+      _older_other_directory_or_none -> :ets.insert(table, {key, shard_data_path, index})
+    end
+
+    :ok
+  rescue
+    error -> {:error, {:replay_log_mark_failed, error}}
+  end
+
+  def replay_logged_index(projector, shard_data_path)
+      when is_atom(projector) and is_binary(shard_data_path) do
+    table = ensure_replay_reservation_registry()
+
+    case :ets.lookup(table, {:logged, projector}) do
+      [{_key, ^shard_data_path, index}] when is_integer(index) and index >= 0 -> index
+      _none_or_other_directory -> 0
+    end
+  rescue
+    _ -> 0
+  end
+
+  def replay_reservation_max_index(projector) when is_atom(projector) do
+    case :ets.lookup(ensure_replay_reservation_registry(), projector) do
+      [{^projector, _min_index, max_index, _flushed_index}] when is_integer(max_index) ->
+        max_index
+
+      _missing ->
+        nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  # History from `floor` on went with a projector killed outright. Raft
+  # writes it again only by replaying its commands, on the node's next start,
+  # and only from where the history projected index stands; so that index
+  # stays below the floor until then, however far newer history gets. Like
+  # every mark here it names the shard data directory.
+  def mark_history_lost(projector, shard_data_path, floor)
+      when is_atom(projector) and is_binary(shard_data_path) and is_integer(floor) and
+             floor > 0 do
+    table = ensure_replay_reservation_registry()
+    key = {:lost, projector}
+
+    case :ets.lookup(table, key) do
+      [{^key, ^shard_data_path, lost}] when is_integer(lost) and lost <= floor -> :ok
+      _later_other_directory_or_none -> :ets.insert(table, {key, shard_data_path, floor})
+    end
+
+    :ok
+  rescue
+    error -> {:error, {:history_lost_mark_failed, error}}
+  end
+
+  def lost_history_publish_limit(projector, shard_data_path)
+      when is_atom(projector) and is_binary(shard_data_path) do
+    case :ets.whereis(@replay_reservation_registry) do
+      :undefined ->
+        :infinity
+
+      table ->
+        case :ets.lookup(table, {:lost, projector}) do
+          [{_key, ^shard_data_path, floor}] when is_integer(floor) -> floor - 1
+          _none_or_other_directory -> :infinity
+        end
+    end
+  rescue
+    ArgumentError -> :infinity
+  end
+
   def replay_recovery_required?(projector) when is_atom(projector) do
     table = ensure_replay_reservation_registry()
 
@@ -137,7 +247,7 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     table = ensure_pending_registry(@pending_registry)
 
     case :ets.lookup(table, projector) do
-      [{^projector, counter, max_pending}] -> {:ok, counter, max_pending}
+      [{^projector, counter, max_pending, owner}] -> {:ok, counter, max_pending, owner}
       _ -> :error
     end
   rescue
@@ -222,6 +332,48 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     end
   end
 
+  # Whether history waits in the overflow queue: an entry that is not the
+  # tombstone of one already removed, in a row the drain will take. Rows a
+  # writer died before committing are dropped by the drain, so they do not
+  # count.
+  def overflow_history_pending?(projector) when is_atom(projector) do
+    case :ets.whereis(@overflow_registry) do
+      :undefined -> {:ok, false}
+      table -> {:ok, overflow_history_pending?(table, projector, {projector, 0})}
+    end
+  rescue
+    error -> {:error, {:overflow_read_failed, error}}
+  end
+
+  defp overflow_history_pending?(table, projector, key) do
+    case :ets.next(table, key) do
+      {^projector, _sequence} = next_key ->
+        case :ets.lookup(table, next_key) do
+          [{_key, {:pending, entries, writer}}] ->
+            (not abandoned_writer?(writer) and history_entries?(entries)) or
+              overflow_history_pending?(table, projector, next_key)
+
+          [{_key, {:ready, entries}}] ->
+            history_entries?(entries) or overflow_history_pending?(table, projector, next_key)
+
+          # Drained meanwhile.
+          [] ->
+            overflow_history_pending?(table, projector, next_key)
+
+          _invalid ->
+            true
+        end
+
+      _end_or_other_projector ->
+        false
+    end
+  end
+
+  defp history_entries?(entries) when is_list(entries),
+    do: Enum.any?(entries, &(not match?(%{tombstone: true}, &1)))
+
+  defp history_entries?(_invalid), do: true
+
   # Rows are staged and committed by the applying process on this node.
   defp abandoned_writer?(writer) when is_pid(writer), do: not Process.alive?(writer)
   defp abandoned_writer?(_writer), do: false
@@ -233,6 +385,53 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     :ok
   rescue
     error -> {:error, {:overflow_delete_failed, error}}
+  end
+
+  # A stopping projector fills the overflow row it took with
+  # `append_overflow(projector, [])` with the history it never flushed. The
+  # row keeps its place in drain order. The hand-over names the shard data
+  # directory: a projector of the same name started for another directory (a
+  # restarted instance) drops it instead of writing it there.
+  def hand_over(projector, _shard_data_path, sequence, []),
+    do: delete_overflow(projector, sequence)
+
+  def hand_over(projector, shard_data_path, sequence, entries)
+      when is_atom(projector) and is_binary(shard_data_path) and is_integer(sequence) and
+             sequence > 0 and is_list(entries) do
+    registry = ensure_pending_registry(@pending_registry)
+    overflow = ensure_overflow_registry()
+
+    sequences =
+      case :ets.lookup(registry, {:hand_over, projector}) do
+        [{_key, ^shard_data_path, sequences}] -> sequences
+        _none_or_other_directory -> []
+      end
+
+    # The marker goes first: a row it names but never filled stays a
+    # placeholder of a dead writer, which the drain drops.
+    :ets.insert(registry, {{:hand_over, projector}, shard_data_path, [sequence | sequences]})
+    :ets.insert(overflow, {{projector, sequence}, {:ready, entries}})
+    :ok
+  rescue
+    error -> {:error, {:history_hand_over_failed, error}}
+  end
+
+  def take_hand_over(projector, shard_data_path)
+      when is_atom(projector) and is_binary(shard_data_path) do
+    registry = ensure_pending_registry(@pending_registry)
+
+    case :ets.take(registry, {:hand_over, projector}) do
+      [{_key, ^shard_data_path, _sequences}] ->
+        :ok
+
+      [{_key, _other_directory, sequences}] ->
+        Enum.each(sequences, &delete_overflow(projector, &1))
+
+      [] ->
+        :ok
+    end
+  rescue
+    error -> {:error, {:history_hand_over_take_failed, error}}
   end
 
   def take_overflow(projector, max_entries)
@@ -255,6 +454,8 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     ])
 
     :ets.delete(replay_table, projector)
+    :ets.delete(replay_table, {:logged, projector})
+    :ets.delete(replay_table, {:lost, projector})
     :ok
   rescue
     error -> {:error, {:pending_discard_failed, error}}

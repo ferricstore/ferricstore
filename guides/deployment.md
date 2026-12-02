@@ -84,13 +84,13 @@ The TCP acceptor uses the following socket options (hardcoded in `ferricstore_se
 docker run -p 6388:6388 \
   -e FERRICSTORE_PROTECTED_MODE=false \
   -v ferricstore_data:/data \
-  quay.io/ferricstore/ferricstore:0.12.15
+  quay.io/ferricstore/ferricstore:0.12.23
 ```
 
 The official image is published publicly to Quay.io:
 
 ```bash
-docker pull quay.io/ferricstore/ferricstore:0.12.15
+docker pull quay.io/ferricstore/ferricstore:0.12.23
 ```
 
 Current release images are published as multi-arch images for `linux/amd64`
@@ -110,7 +110,7 @@ docker run --rm -p 6388:6388 -p 8080:8080 \
   -e FERRICSTORE_HTTP_TLS_KEY_FILE=/run/secrets/ferricstore/http-key.pem \
   -v "$PWD/certs:/run/secrets/ferricstore:ro" \
   -v ferricstore_data:/data \
-  quay.io/ferricstore/ferricstore:0.12.15
+  quay.io/ferricstore/ferricstore:0.12.23
 ```
 
 Create a least-privilege ACL identity before sending requests. Certificate
@@ -127,7 +127,7 @@ docker run -p 6388:6388 \
   --security-opt seccomp=unconfined \
   -e FERRICSTORE_PROTECTED_MODE=true \
   -v /mnt/nvme/ferricstore:/data \
-  quay.io/ferricstore/ferricstore:0.12.15
+  quay.io/ferricstore/ferricstore:0.12.23
 ```
 
 #### Give the Container Time to Stop
@@ -272,7 +272,7 @@ spec:
       terminationGracePeriodSeconds: 120
       containers:
         - name: ferricstore
-          image: quay.io/ferricstore/ferricstore:0.12.15
+          image: quay.io/ferricstore/ferricstore:0.12.23
           ports:
             - name: native
               containerPort: 6388
@@ -547,14 +547,22 @@ is never claimed by one); at level 8 every replica claims the same Flows
 (below it, a node whose LMDB writer is behind, or that restarted, can claim a
 different hibernated Flow than the others); at level 9 a large sorted set lives
 in its own counted tree file, so ZRANK and ZRANGE by index stay O(log N) (below
-it they walk the set from its start). After the first start of a new
-cluster, once every node is up, raise it to the level the release supports:
+it they walk the set from its start); at level 10 MULTI takes ZUNION, ZINTER,
+ZDIFF, their STORE forms, ZINTERCARD, ZRANGESTORE, ZRANGEBYLEX, ZREVRANGEBYLEX,
+ZLEXCOUNT, the ZREMRANGEBY* commands and ZMPOP; at level 11 DEL, UNLINK, SET,
+RENAME, COPY, EXPIRE, PERSIST and the STORE forms work on collections past the
+per-command member bound (below it they are refused there); at level 12
+EXPIRE on a collection, PERSIST and EXPIRE with a flag change the TTL in one
+compound entry (below it they run as one-command transactions, 20-40 ms
+each on macOS). After the first
+start of a new cluster, once every node is up, raise it to the level the
+release supports:
 
 ```bash
 bin/ferricstore rpc 'IO.inspect(FerricStore.cluster_feature_level())'
-# {:ok, %{supported: 9, active: 0, shards: [0, 0, 0, 0]}}
+# {:ok, %{supported: 12, active: 0, shards: [0, 0, 0, 0]}}
 
-bin/ferricstore rpc 'IO.inspect(FerricStore.raise_cluster_feature_level(9))'
+bin/ferricstore rpc 'IO.inspect(FerricStore.raise_cluster_feature_level(11))'
 ```
 
 ## Upgrading a Cluster
@@ -673,6 +681,42 @@ shard_0: 2
     dedicated Bitcask before the raise moves on its first write after it. The
     storage compacts these files and removes the ones no set names; see
     `docs/sorted-set-tree-design.md`.
+  - 10: MULTI queues ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE,
+    ZDIFFSTORE, ZINTERCARD, ZRANGESTORE, ZRANGEBYLEX, ZREVRANGEBYLEX,
+    ZLEXCOUNT, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX and ZMPOP;
+    releases before it do not have these commands, so a transaction holding
+    one would apply on them differently. The ones that write (the STORE
+    forms, ZRANGESTORE, the ZREMRANGEBY* commands and ZMPOP) run as
+    one-command transactions: the shard decides from what it has applied and
+    writes with nothing in between. Below level 10 they read on the node the
+    client is connected to, which may not have applied the latest write yet,
+    and write as separate steps.
+  - 11: one replicated entry applies at most `:compound_member_apply_budget`
+    members (4,096 by default) and reads at most
+    `:transaction_result_byte_budget` bytes (8 MiB). Commands whose members
+    come from stored data rather than from the request apply past them:
+    DEL, UNLINK and SET over a collection remove every member, a page of the
+    member bound at a time; RENAME, RENAMENX, COPY, EXPIRE, PEXPIRE,
+    EXPIREAT, PEXPIREAT, PERSIST, ZREMRANGEBY* and the STORE forms apply with
+    the largest bounds, 100,000 members and 64 MiB. Past those they are
+    refused whole with `ERR too many members in one command (the limit is
+    100000)`. SUNIONSTORE, SINTERSTORE and SDIFFSTORE run as one-command
+    transactions, as the sorted-set STORE forms do from level 10. Below
+    level 11 these commands are refused for a collection past the configured
+    bound. Applying one entry holds the shard's writes for its duration:
+    about 0.7 s for a RENAME of 20,000 members on macOS. SPOP picks its
+    members evenly from the set's members (below level 11 a set whose
+    members share a prefix, such as `m1`..`m200`, gave up its first members
+    in order); every replica still picks the same. XCLAIM, XAUTOCLAIM,
+    XSETID and XGROUP DESTROY, CREATECONSUMER, DELCONSUMER and SETID are
+    replicated stream operations older releases do not have: they run from
+    level 11 and answer `ERR ... needs cluster feature level 11` below it.
+  - 12: EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT and PERSIST on a collection,
+    and each of them with NX, XX, GT or LT on any key, run as one compound
+    command entry instead of a one-command transaction, whose journal costs
+    two synced appends: on macOS EXPIRE on a hash fell from 20 to 0.3 ms.
+    The entry keeps level 11's bounds, 100,000 members and 64 MiB, checked
+    before a member's value is read. Older releases refuse the entry.
 - Raising is safe to repeat, including after a partial failure.
 - Levels never go down. Do not downgrade a node below the active level.
 - Once a level is active, a node whose release does not support it cannot join.

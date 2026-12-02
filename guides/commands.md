@@ -22,24 +22,29 @@ FerricStore implements these command names and argument shapes across native TCP
 mode and the embedded API:
 
 GET, SET (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL), DEL, EXISTS, MGET, MSET, MSETNX, INCR, DECR, INCRBY, DECRBY, INCRBYFLOAT,
-APPEND, STRLEN, GETSET, GETDEL, GETEX, SETNX, SETEX, PSETEX, GETRANGE, SETRANGE,
-HSET, HGET, HDEL, HMGET, HGETALL, HEXISTS, HKEYS, HVALS, HLEN, HINCRBY, HINCRBYFLOAT,
-HSETNX, HSTRLEN, HRANDFIELD, HSCAN, HEXPIRE, HTTL, HPERSIST, HPEXPIRE, HPTTL, HEXPIRETIME, HGETDEL, HGETEX, HSETEX,
-LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET, LREM, LTRIM, LPOS, LINSERT, LMOVE, RPOPLPUSH, LPUSHX, RPUSHX,
+APPEND, STRLEN, GETSET, GETDEL, GETEX, SETNX, SETEX, PSETEX, GETRANGE, SETRANGE, LCS,
+HSET, HMSET, HGET, HDEL, HMGET, HGETALL, HEXISTS, HKEYS, HVALS, HLEN, HINCRBY, HINCRBYFLOAT,
+HSETNX, HSTRLEN, HRANDFIELD, HSCAN, HEXPIRE, HTTL, HPERSIST, HPEXPIRE, HPTTL, HEXPIRETIME, HEXPIREAT,
+HPEXPIREAT, HPEXPIRETIME, HGETDEL, HGETEX, HSETEX,
+LPUSH, RPUSH, LPOP, RPOP, LMPOP, LRANGE, LLEN, LINDEX, LSET, LREM, LTRIM, LPOS, LINSERT, LMOVE, RPOPLPUSH, LPUSHX, RPUSHX,
 SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SRANDMEMBER, SPOP, SDIFF, SINTER, SUNION,
 SDIFFSTORE, SINTERSTORE, SUNIONSTORE, SINTERCARD, SMOVE, SSCAN,
 ZADD (NX/XX/GT/LT/CH/INCR), ZSCORE, ZRANK, ZREVRANK, ZRANGE, ZREVRANGE, ZCARD, ZREM, ZINCRBY,
 ZCOUNT, ZPOPMIN, ZPOPMAX, ZRANDMEMBER, ZMSCORE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZSCAN,
-XADD, XLEN, XRANGE, XREVRANGE, XREAD (including BLOCK), XTRIM, XDEL, XINFO STREAM,
-XGROUP CREATE, XREADGROUP, XACK,
+ZUNION, ZINTER, ZDIFF, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD, ZRANGESTORE,
+ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX, ZMPOP,
+XADD, XLEN, XRANGE, XREVRANGE, XREAD (including BLOCK), XTRIM, XDEL, XSETID, XINFO STREAM,
+XINFO GROUPS, XINFO CONSUMERS, XGROUP CREATE, XGROUP DESTROY, XGROUP CREATECONSUMER,
+XGROUP DELCONSUMER, XGROUP SETID, XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM,
 EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, TTL, PTTL, PERSIST, EXPIRETIME, PEXPIRETIME,
-SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP,
+SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO,
 PFADD, PFCOUNT, PFMERGE,
 GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH, GEOSEARCHSTORE,
-PING, ECHO, DBSIZE, KEYS, FLUSHDB, FLUSHALL, INFO, TYPE, UNLINK, RENAME, RENAMENX, COPY, RANDOMKEY,
+PING, ECHO, TIME, LATENCY, DBSIZE, KEYS, FLUSHDB, FLUSHALL, INFO, TYPE, TOUCH, SORT, SORT_RO, UNLINK, RENAME, RENAMENX, COPY, RANDOMKEY,
 OBJECT HELP/REFCOUNT, SCAN, CONFIG GET/SET/RESETSTAT/REWRITE,
 SLOWLOG GET/LEN/RESET, COMMAND/COMMAND COUNT/COMMAND LIST/COMMAND INFO/COMMAND DOCS/COMMAND GETKEYS,
 MULTI, EXEC, DISCARD, WATCH, UNWATCH, SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH,
+SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH, PUBSUB SHARDCHANNELS/SHARDNUMSUB,
 CLIENT ID/SETNAME/GETNAME/INFO/LIST/TRACKING/CACHING/TRACKINGINFO/GETREDIR, HELLO, AUTH, QUIT, RESET
 
 ### FerricStore-Native Flow Commands
@@ -248,7 +253,7 @@ documented in `guides/flow-elixir-sdk.md`.
 | `SELECT` | Returns error -- FerricStore is single-database |
 | `INFO` | Returns FerricStore-specific sections (`raft`, `bitcask`, `ferricstore`, `keydir_analysis`, `namespace_config`) |
 | `WAIT` | Always returns `0` immediately (no replica acknowledgement) |
-| `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP` | Supported by native TCP and as one isolated transport-gateway request; not available in embedded mode |
+| `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`/`BZPOPMIN`/`BZPOPMAX`/`BZMPOP` | Supported by native TCP and as one isolated transport-gateway request; not available in embedded mode |
 | `XREAD BLOCK`/`XREADGROUP BLOCK` | Supported by native TCP and as one isolated transport-gateway request via stream waiters; not available in embedded mode |
 
 ### FerricStore-Only Commands
@@ -263,10 +268,6 @@ These are FerricStore-native commands:
 ### Command Names Not Yet Supported
 
 `EVAL`, `EVALSHA`, `EVALSHA_RO`, `EVAL_RO` (Lua scripting),
-`LMPOP`, `ZMPOP`, `BZMPOP` (multi-key pop),
-`ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE` (sorted set store operations),
-`ZRANGESTORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
-`SORT`, `SORT_RO`,
 `OBJECT` extended subcommands (`OBJECT PERSIST`, `OBJECT COPY`),
 `CLUSTER` (full cluster command family),
 `DUMP`, `RESTORE`, `MIGRATE`, `MOVE`,
@@ -521,6 +522,22 @@ Overwrites part of a string starting at the given byte offset. If the key does n
 | **Elixir return** | `{:ok, integer()}` |
 | **Status** | Supported |
 
+### LCS
+
+The longest common subsequence of two strings (a missing key is an empty
+string). LEN answers its length; IDX answers the matching ranges, from the
+end, as `{"matches" => [[[a_start, a_end], [b_start, b_end]] ...], "len" =>
+length}`, with MINMATCHLEN dropping shorter ranges and WITHMATCHLEN adding
+each range's length. It takes O(len(a) * len(b)); strings whose lengths
+multiply past 16,777,216 are refused. The keys must share a hash slot. Inside
+MULTI it needs cluster feature level 12.
+
+| | |
+|---|---|
+| **Protocol command** | `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]` |
+| **Return** | Bulk string, integer (LEN) or map (IDX) |
+| **Status** | Supported |
+
 ---
 
 ## Hash Commands
@@ -537,6 +554,18 @@ Sets one or more field-value pairs. Returns the number of NEW fields added (not 
 | **Embedded API** | `FerricStore.hset(key, map)` |
 | **Return** | Integer -- count of new fields added |
 | **Elixir return** | `:ok` |
+| **Status** | Supported |
+
+### HMSET
+
+Sets one or more field-value pairs, as HSET does, and answers `OK`. Redis
+deprecates it in favor of HSET; FerricStore serves it for older clients.
+Inside MULTI it needs cluster feature level 12.
+
+| | |
+|---|---|
+| **Protocol command** | `HMSET key field value [field value ...]` |
+| **Return** | Simple string `OK` |
 | **Status** | Supported |
 
 ### HGET
@@ -661,10 +690,15 @@ FerricStore supports per-field expiry on hash fields:
 | `HPEXPIRE` | `HPEXPIRE key ms [NX\|XX\|GT\|LT] FIELDS count field [field ...]` | Same as HEXPIRE but milliseconds |
 | `HPTTL` | `HPTTL key FIELDS count field [field ...]` | Same as HTTL but milliseconds |
 | `HEXPIRETIME` | `HEXPIRETIME key FIELDS count field [field ...]` | Absolute Unix timestamp (seconds) |
+| `HEXPIREAT` | `HEXPIREAT key unix-seconds [NX\|XX\|GT\|LT] FIELDS count field [field ...]` | Same as HEXPIRE; a time already past deletes the field (`2`) |
+| `HPEXPIREAT` | `HPEXPIREAT key unix-ms [NX\|XX\|GT\|LT] FIELDS count field [field ...]` | Same as HEXPIREAT but milliseconds |
+| `HPEXPIRETIME` | `HPEXPIRETIME key FIELDS count field [field ...]` | Absolute Unix timestamp (milliseconds) |
 | `HGETDEL` | `HGETDEL key FIELDS count field [field ...]` | List of values (nil for missing) |
 | `HGETEX` | `HGETEX key [EX sec\|PX ms\|EXAT ts\|PXAT ms\|PERSIST] FIELDS count field [...]` | List of values; a TTL of 0 or a past time deletes the fields |
 | `HSETEX` | `HSETEX key [FNX\|FXX] [EX sec\|PX ms\|EXAT ts\|PXAT ms\|KEEPTTL] FIELDS count field value [...]` | `1` when set, `0` when FNX/FXX refused; without an expiry option it clears the fields' TTL |
 | `HSETEX` (FerricStore form) | `HSETEX key seconds field value [field value ...]` | Count of new fields |
+
+Inside MULTI, HEXPIREAT, HPEXPIREAT and HPEXPIRETIME need cluster feature level 12.
 
 **Status:** Supported for native TCP and embedded command handlers.
 
@@ -741,6 +775,20 @@ Push only if the list already exists. Returns 0 if the key does not exist.
 | **Protocol command** | `LPUSHX key element [element ...]`, `RPUSHX key element [element ...]` |
 | **Status** | Supported |
 
+### LMPOP
+
+Pops up to `count` elements (one by default) from the first of the keys that
+holds a list with elements, and answers `[key, [element ...]]`, or nil when
+none has. The keys must share a hash slot. Of several keys, which one has
+elements is decided where the pops apply (from cluster feature level 12; one
+key's pop is a single write already). Inside MULTI it needs level 12.
+
+| | |
+|---|---|
+| **Protocol command** | `LMPOP numkeys key [key ...] LEFT\|RIGHT [COUNT count]` |
+| **Return** | Array `[key, [element ...]]` or nil |
+| **Status** | Supported |
+
 ### BLPOP / BRPOP / BLMOVE / BLMPOP
 
 Blocking variants of pop/move. These are only available in native TCP mode -- not in embedded mode. When the list is empty, the connection blocks until an element is pushed or the timeout expires.
@@ -776,7 +824,7 @@ All native TCP mode. Non-existent keys return empty/0.
 | | |
 |---|---|
 | **Protocol command** | `SRANDMEMBER key [count]`, `SPOP key [count]` |
-| **Status** | Supported. Negative count for `SRANDMEMBER` allows duplicates. `SPOP` removes the selected members. |
+| **Status** | Supported. Negative count for `SRANDMEMBER` allows duplicates. `SPOP` removes the selected members; every replica removes the same ones, chosen from the entry's Raft position. From feature level 11 they are spread evenly over the set (below it, a set whose members share a prefix gave up its first members in order). |
 
 ### SDIFF / SINTER / SUNION
 
@@ -942,6 +990,53 @@ Pop the lowest/highest scored members.
 | `ZCARD key` | Supported |
 | `ZREM key member [member ...]` | Supported |
 
+### ZUNION / ZINTER / ZDIFF and their STORE forms
+
+Sorted-set algebra over sorted sets and sets (a set's members score 1; a
+missing key is empty).
+
+| | |
+|---|---|
+| **Protocol command** | `ZUNION numkeys key [key ...] [WEIGHTS weight ...] [AGGREGATE SUM\|MIN\|MAX] [WITHSCORES]`, `ZINTER` (same), `ZDIFF numkeys key [key ...] [WITHSCORES]`; `ZUNIONSTORE dest numkeys key [key ...] [WEIGHTS ...] [AGGREGATE ...]`, `ZINTERSTORE` (same), `ZDIFFSTORE dest numkeys key [key ...]` |
+| **Embedded API** | `FerricStore.zunion(keys, opts)`, `zinter/2`, `zdiff/2`, `zunionstore(dest, keys, opts)`, `zinterstore/3`, `zdiffstore/2` (`weights:`, `aggregate:`, `withscores:`) |
+| **Return** | Read forms: members by score (with scores for WITHSCORES); STORE forms: integer, the stored member count |
+| **Status** | Supported. A STORE replaces its destination, whatever its type, and deletes it for an empty result. Keys must share a slot on a cluster. A score past the largest double is refused (`ERR resulting score is not a number (NaN)`). From feature level 10 a STORE runs as a one-command transaction (computed where it is written), and MULTI takes these commands. |
+
+### ZINTERCARD / ZRANGESTORE
+
+| | |
+|---|---|
+| **Protocol command** | `ZINTERCARD numkeys key [key ...] [LIMIT limit]`, `ZRANGESTORE dst src min max [BYSCORE\|BYLEX] [REV] [LIMIT offset count]` |
+| **Embedded API** | `FerricStore.zintercard(keys, limit: n)`, `FerricStore.zrangestore(dst, src, start, stop, by: :score \| :lex, rev: true, limit: {offset, count})` |
+| **Return** | Integer: the intersection's size (up to LIMIT), or the stored member count |
+| **Status** | Supported. ZRANGESTORE selects as ZRANGE does and refuses WITHSCORES. From feature level 10 ZRANGESTORE runs as a one-command transaction, and MULTI takes both. |
+
+### ZRANGEBYLEX / ZREVRANGEBYLEX / ZLEXCOUNT
+
+| | |
+|---|---|
+| **Protocol command** | `ZRANGEBYLEX key min max [LIMIT offset count]`, `ZREVRANGEBYLEX key max min [LIMIT offset count]`, `ZLEXCOUNT key min max` |
+| **Embedded API** | `FerricStore.zrangebylex(key, min, max, limit: {offset, count})`, `zrevrangebylex/4`, `zlexcount/3` |
+| **Return** | Members in member order; ZLEXCOUNT an integer |
+| **Status** | Supported, with Redis's bounds (`-`, `+`, `[a`, `(a`). Meant for members that share one score. Inside MULTI from feature level 10. |
+
+### ZREMRANGEBYRANK / ZREMRANGEBYSCORE / ZREMRANGEBYLEX / ZMPOP
+
+| | |
+|---|---|
+| **Protocol command** | `ZREMRANGEBYRANK key start stop`, `ZREMRANGEBYSCORE key min max`, `ZREMRANGEBYLEX key min max`, `ZMPOP numkeys key [key ...] MIN\|MAX [COUNT count]` |
+| **Embedded API** | `FerricStore.zremrangebyrank/3`, `zremrangebyscore/3`, `zremrangebylex/3`, `zmpop(keys, :min \| :max, count: n)` |
+| **Return** | Integer (members removed); ZMPOP `[key, [[member, score], ...]]` or nil |
+| **Status** | Supported. From feature level 10 each runs as a one-command transaction (decided where it is written), and MULTI takes them. |
+
+### BZPOPMIN / BZPOPMAX / BZMPOP
+
+| | |
+|---|---|
+| **Protocol command** | `BZPOPMIN key [key ...] timeout`, `BZPOPMAX key [key ...] timeout`, `BZMPOP timeout numkeys key [key ...] MIN\|MAX [COUNT count]` |
+| **Return** | BZPOPMIN/BZPOPMAX `[key, member, score]`; BZMPOP `[key, [[member, score], ...]]`; nil on timeout |
+| **Status** | Supported by native TCP and as one isolated transport-gateway request; not in embedded mode or inside MULTI. They pop at once from the first key with members, or wait until a write gives one members (on every node, whichever writes it). Waiters are served in arrival order. |
+
 ---
 
 ## Stream Commands
@@ -1004,17 +1099,25 @@ Returns stream metadata as a map.
 | **Return** | Map with `length`, `first-entry`, `last-entry`, `last-generated-id`, `groups` |
 | **Status** | Subset of FerricStore XINFO. FULL option not yet supported. |
 
-### XGROUP CREATE / XREADGROUP / XACK
-
-Consumer group support:
+### Consumer groups
 
 | Command | Syntax | Notes |
 |---------|--------|-------|
 | `XGROUP CREATE` | `XGROUP CREATE key group id [MKSTREAM]` | `$` for new-only, `0` for all |
 | `XREADGROUP` | `XREADGROUP GROUP group consumer [COUNT count] STREAMS key [key ...] id [id ...]` | `>` for new messages, `0` for pending |
 | `XACK` | `XACK key group id [id ...]` | Returns count acknowledged |
+| `XPENDING` | `XPENDING key group [[IDLE min-idle-time] start end count [consumer]]` | Summary `[count, first, last, [[consumer, "count"], ...]]`, or `[id, consumer, idle ms, deliveries]` per entry |
+| `XINFO GROUPS` | `XINFO GROUPS key` | A map per group: `name`, `consumers`, `pending`, `last-delivered-id`; `entries-read` and `lag` are nil (not tracked) |
+| `XINFO CONSUMERS` | `XINFO CONSUMERS key group` | A map per consumer: `name`, `pending`, `idle`, `inactive` (both since its last delivery) |
+| `XCLAIM` | `XCLAIM key group consumer min-idle-time id [id ...] [IDLE ms] [TIME unix-ms] [RETRYCOUNT count] [FORCE] [JUSTID] [LASTID id]` | Claimed entries, or IDs with JUSTID (which counts no delivery). An entry the stream no longer holds leaves the pending list instead |
+| `XAUTOCLAIM` | `XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]` | `[next start, claimed, deleted IDs]`; looks at up to 10 entries per one it claims |
+| `XGROUP DESTROY` | `XGROUP DESTROY key group` | 1, or 0 for no such group |
+| `XGROUP CREATECONSUMER` | `XGROUP CREATECONSUMER key group consumer` | 1, or 0 when it exists |
+| `XGROUP DELCONSUMER` | `XGROUP DELCONSUMER key group consumer` | The consumer's pending entries, which leave the pending list |
+| `XGROUP SETID` | `XGROUP SETID key group id\|$ [ENTRIESREAD n]` | `ENTRIESREAD` is accepted and not tracked |
+| `XSETID` | `XSETID key last-id [ENTRIESADDED n] [MAXDELETEDID id]` | Never below the stream's last entry; the options are accepted and not tracked |
 
-Consumer group state (pending entries, consumers, last-delivered-id) is tracked in ETS. XGROUP DESTROY, DELCONSUMER, and SETID are not yet implemented.
+A group's last-delivered ID, consumers and pending entries are stored with the stream and replicated with it; a node keeps a cache of them. XCLAIM, XAUTOCLAIM, XSETID and the XGROUP subcommands other than CREATE are replicated stream operations older releases do not have, so they run from feature level 11 (below it they answer `ERR ... needs cluster feature level 11`). Like every stream command, XPENDING, XCLAIM, XAUTOCLAIM and XSETID are refused inside MULTI. XAUTOCLAIM's COUNT is bounded by one entry's member bound (`:compound_member_apply_budget`, 4,096 by default) over 10. Replies give entries in FerricStore's flat form, `[id, field, value, ...]`, as XRANGE does.
 
 ---
 
@@ -1030,6 +1133,46 @@ Returns the type of a key as a simple string.
 | **Return** | Simple string: `string`, `hash`, `list`, `set`, `zset`, `stream`, or `none` |
 | **Status** | Supported |
 
+### TOUCH
+
+Counts the given keys that exist, as EXISTS does (a key given twice counts
+twice). A key's access time is tracked per node as it is read. Inside MULTI it
+needs cluster feature level 12.
+
+| | |
+|---|---|
+| **Protocol command** | `TOUCH key [key ...]` |
+| **Return** | Integer |
+| **Status** | Supported |
+
+### SORT / SORT_RO
+
+Sorts the elements of a list, set or sorted set: as numbers (an element that
+is not one answers `ERR One or more scores can't be converted into double`),
+or as strings with ALPHA; DESC reverses, and ties sort by the element. BY
+sorts by weights read from keys named by a pattern (`weight_*`, or
+`hash_*->field` for a hash field; a missing weight counts as 0), and a BY
+pattern without `*` keeps a list's or sorted set's own order. GET answers
+values named by patterns instead of the elements (`#` is the element; a
+missing value is nil). LIMIT offset count takes a range of the result.
+
+As in Redis Cluster, a BY or GET pattern is taken only when the keys it names
+share the sorted key's hash slot (a `{tag}` before any wildcard), else `ERR BY
+option of SORT denied in Cluster mode ...`; and since those keys cannot be
+checked in advance, only a user with read access to every key may use one.
+
+SORT ... STORE replaces the destination (same slot) with the result as a
+list, or deletes it when the result is empty, and answers the count; a
+missing GET value is stored as an empty string. STORE needs cluster feature
+level 12, where the read and the write run as one-command transaction.
+SORT_RO refuses STORE. Inside MULTI both need level 12.
+
+| | |
+|---|---|
+| **Protocol command** | `SORT key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC\|DESC] [ALPHA] [STORE destination]` |
+| **Return** | Array, or integer with STORE |
+| **Status** | Supported |
+
 ### RENAME / RENAMENX / COPY
 
 | Command | Syntax | Return | Notes |
@@ -1038,7 +1181,7 @@ Returns the type of a key as a simple string.
 | `RENAMENX` | `RENAMENX key newkey` | `1` (renamed) or `0` (dest exists) | Same key returns 0 |
 | `COPY` | `COPY source dest [REPLACE]` | `1` (success) or error | REPLACE overwrites existing dest |
 
-**Note:** These operate on plain string keys only. Renaming compound data structures (hash, list, set, zset) is not supported -- only the raw value is copied.
+**Note:** These move or copy any type, with its TTL. Keys must share a slot on a cluster. One command moves at most the per-command member bound (4,096 by default); from feature level 11 RENAME, RENAMENX and COPY move up to 100,000 members and 64 MiB, and are refused whole past that.
 
 ### SCAN
 
@@ -1111,6 +1254,13 @@ Bitmap operations work at the bit level on string values. Bits are numbered MSB-
 | `BITCOUNT` | `BITCOUNT key [start end [BYTE\|BIT]]` | Integer (count of set bits) | Supported including BYTE/BIT mode |
 | `BITPOS` | `BITPOS key bit [start [end [BYTE\|BIT]]]` | Integer (position or -1) | Supported |
 | `BITOP` | `BITOP AND\|OR\|XOR\|NOT destkey key [key ...]` | Integer (dest string length) | Supported |
+| `BITFIELD` | `BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset increment] [OVERFLOW WRAP\|SAT\|FAIL] ...` | Array: per GET the field, per SET the old value, per INCRBY the new one (nil when OVERFLOW FAIL refused it) | Supported; SET and INCRBY need cluster feature level 12 |
+| `BITFIELD_RO` | `BITFIELD_RO key [GET type offset ...]` | Array of fields | Supported |
+
+BITFIELD types are `i1`..`i64` and `u1`..`u63`; an offset `#N` is N fields of
+the type. Its SET and INCRBY run as one compound entry from cluster feature
+level 12, keeping the key's TTL, and are refused below it; inside MULTI both
+commands need level 12.
 
 ---
 
@@ -1135,12 +1285,31 @@ Backed by mmap NIF resources. Each filter is a memory-mapped file at `data_dir/p
 | `BF.RESERVE` | `BF.RESERVE key error_rate capacity` | `+OK` or error | error_rate: (0,1), capacity: positive int |
 | `BF.ADD` | `BF.ADD key element` | `1` (added) or `0` | Auto-creates with defaults (0.01, 100) |
 | `BF.MADD` | `BF.MADD key element [element ...]` | Array of 1/0 | Auto-creates |
+| `BF.INSERT` | `BF.INSERT key [CAPACITY c] [ERROR e] [EXPANSION x] [NOCREATE] [NONSCALING] ITEMS item [item ...]` | Array of 1/0 | A missing filter is reserved with CAPACITY and ERROR (defaults 100, 0.01), or refused with `ERR not found` under NOCREATE; EXPANSION and NONSCALING are taken and change nothing |
 | `BF.EXISTS` | `BF.EXISTS key element` | `1` (may exist) or `0` | Returns 0 for non-existent keys |
 | `BF.MEXISTS` | `BF.MEXISTS key element [element ...]` | Array of 1/0 | Returns all 0s for non-existent keys |
 | `BF.CARD` | `BF.CARD key` | Integer | Items added count |
 | `BF.INFO` | `BF.INFO key` | Array: Capacity, Size, filters, items, expansion, error rate, hashes, bits | |
 
 **Status:** Uses FerricStoreBloom module syntax. Optimal sizing uses `m = -n*ln(p) / (ln(2))^2`. No scaling/expansion support (single filter).
+
+**A lost file.** Each Bloom, Cuckoo, Count-Min and Top-K key keeps its data in
+a file on every replica. If one node loses a key's file (a disk fault, a file
+removed by hand), that key is damaged on that node only: its writes there
+answer `ERR bloom filter file is missing on this node; it is copied back from a
+replica that has it` (or the cuckoo, count-min or top-k form), its reads answer
+`ERR ... file is missing`, and RENAME and COPY carry the damage to the new key.
+The rest of the shard keeps applying and the node restarts normally.
+
+The node then copies the file back from a replica that still has it: when a
+command finds it missing, and at startup for every key whose file is gone. The
+copy is the file exactly as of a point in the shard's log, so no write is lost
+or counted twice, and the key answers normally again within seconds. This
+needs cluster feature level 12. If no replica has the file, the key stays
+damaged; DEL heals it (create it again afterwards), as does a snapshot install.
+`FERRICSTORE.DOCTOR CHECK SCOPE PROB_FILES` lists the keys whose file this node
+lacks. FerricStore never rebuilds a file empty, which would silently forget its
+members.
 
 ---
 
@@ -1153,6 +1322,8 @@ Backed by mmap NIF resources at `data_dir/prob/shard_N/KEY.cuckoo`. Supports del
 | `CF.RESERVE` | `CF.RESERVE key capacity` | `+OK` or error | Bucket size: 4 |
 | `CF.ADD` | `CF.ADD key element` | `1` or error (filter full) | Auto-creates with capacity 1024 |
 | `CF.ADDNX` | `CF.ADDNX key element` | `1` (added), `0` (already exists), or error | |
+| `CF.INSERT` | `CF.INSERT key [CAPACITY c] [NOCREATE] ITEMS item [item ...]` | Array: `1` added, `-1` filter full | A missing filter is created with CAPACITY (default 1024), or refused with `ERR not found` under NOCREATE |
+| `CF.INSERTNX` | `CF.INSERTNX key [CAPACITY c] [NOCREATE] ITEMS item [item ...]` | Array: `1` added, `0` may exist, `-1` full | As CF.INSERT, adding with CF.ADDNX |
 | `CF.DEL` | `CF.DEL key element` | `1` (deleted) or `0` (not found) | Deletes one occurrence |
 | `CF.EXISTS` | `CF.EXISTS key element` | `1` or `0` | |
 | `CF.MEXISTS` | `CF.MEXISTS key element [element ...]` | Array of 1/0 | |
@@ -1316,7 +1487,8 @@ Supported scopes:
 | `BITCASK` | Keydir availability, keydir binary bytes, data file count, and data bytes per shard |
 | `BLOB_REFS` | Large-value blob segment metadata and protected blob refs |
 | `FLOW_LMDB` | Flow LMDB projection health, pending ops, oldest pending age, replay-safe lag, and degraded shards |
-| `ALL` | All supported scopes |
+| `PROB_FILES` | Bloom, Cuckoo, Count-Min and Top-K keys whose file this node lost (up to 100 listed per shard). It scans every type marker, so `ALL` leaves it out; run it with `START CHECK SCOPE PROB_FILES` on a large keyspace |
+| `ALL` | `BITCASK`, `BLOB_REFS` and `FLOW_LMDB` |
 
 Subcommands:
 
@@ -1354,6 +1526,37 @@ Repair notes:
 ---
 
 ## Server Commands
+
+### TIME
+
+The answering node's clock: Unix seconds and the microseconds into that
+second, as two bulk strings. Not taken inside MULTI.
+
+| | |
+|---|---|
+| **Protocol command** | `TIME` |
+| **Return** | Array of two bulk strings |
+| **Status** | Supported |
+
+### LATENCY
+
+The latency monitor and latency histograms, as Redis keeps them, for the
+node that answers. With `CONFIG SET latency-monitor-threshold <ms>` above 0
+(0, off, is the default), a command that ran at least that long adds a
+sample to the `command` event (one per second, its worst; the latest 160
+kept). With `CONFIG SET latency-tracking yes` every command counts into its
+histogram of power-of-two microsecond buckets; FerricStore keeps it off by
+default (Redis keeps it on), so commands do not pay for it.
+
+| Subcommand | Return |
+|------------|--------|
+| `LATENCY LATEST` | `[[event, unix-seconds, latest-ms, max-ms], ...]` |
+| `LATENCY HISTORY event` | `[[unix-seconds, ms], ...]`, oldest first |
+| `LATENCY RESET [event ...]` | Integer: events reset (all without arguments) |
+| `LATENCY GRAPH event` | A text graph of the event's samples |
+| `LATENCY DOCTOR` | A text report |
+| `LATENCY HISTOGRAM [command ...]` | `{command => {"calls" => n, "histogram_usec" => {bucket => cumulative count}}}` |
+| `LATENCY HELP` | Help lines |
 
 ### PING / ECHO
 
@@ -1433,7 +1636,7 @@ Handled via `dispatch_client/3` with per-connection state:
 | `DEBUG SLEEP` | `DEBUG SLEEP seconds` | `+OK` | Testing only. Logged to audit log. |
 | `MODULE LIST` | `MODULE LIST` | Empty array | Modules not supported |
 | `WAITAOF` | `WAITAOF numlocal numreplicas timeout` | `[0, 0]` | Stub |
-| `MEMORY USAGE` | `MEMORY USAGE key` | Integer (estimated bytes) | |
+| `MEMORY USAGE` | `MEMORY USAGE key [SAMPLES count]` | Integer (estimated bytes) | A hash, list, set, sorted set or stream is estimated from its member count and its first `count` members (default 5, 0 for all), as in Redis |
 
 ---
 
@@ -1463,6 +1666,22 @@ Transactions work at the connection level. WATCH implements optimistic locking -
 | `PUBSUB CHANNELS` | `PUBSUB CHANNELS [pattern]` | Array of active channels |
 | `PUBSUB NUMSUB` | `PUBSUB NUMSUB [channel ...]` | Array of `[channel, count, ...]` |
 | `PUBSUB NUMPAT` | `PUBSUB NUMPAT` | Integer (pattern subscriptions) |
+| `SSUBSCRIBE` | `SSUBSCRIBE shardchannel [shardchannel ...]` | Push messages: `[ssubscribe, shardchannel, count]`; the count is of shard channels only |
+| `SUNSUBSCRIBE` | `SUNSUBSCRIBE [shardchannel ...]` | Push messages: `[sunsubscribe, shardchannel, count]` |
+| `SPUBLISH` | `SPUBLISH shardchannel message` | Integer (shard subscribers on this node that received; shard subscribers on other nodes receive it too) |
+| `PUBSUB SHARDCHANNELS` | `PUBSUB SHARDCHANNELS [pattern]` | Array of active shard channels |
+| `PUBSUB SHARDNUMSUB` | `PUBSUB SHARDNUMSUB [shardchannel ...]` | Array of `[shardchannel, count, ...]` |
+
+Shard channels are a namespace of their own, as in Redis 7: PUBLISH never
+reaches an SSUBSCRIBE subscriber, SPUBLISH never reaches a SUBSCRIBE or
+PSUBSCRIBE subscriber, and PUBSUB CHANNELS and NUMSUB leave shard channels out.
+A shard message arrives as a `PUBSUB_MESSAGE` event of kind `smessage`.
+
+Redis Cluster sends a shard message only to the nodes that serve the channel's
+slot, and answers MOVED to a subscriber on any other node. FerricStore clients
+may subscribe on any node, so every node delivers shard messages, as it does
+PUBLISH. The commands are there for Redis compatibility; they don't cut cluster
+traffic.
 
 ---
 
@@ -1477,6 +1696,10 @@ Transactions work at the connection level. WATCH implements optimistic locking -
 | `ACL WHOAMI` | `ACL WHOAMI` | Current user |
 | `ACL SAVE` | `ACL SAVE` | Persist ACL to file |
 | `ACL LOAD` | `ACL LOAD` | Load ACL from file |
+| `ACL CAT` | `ACL CAT [category]` | Category names, or the commands in a category |
+| `ACL GENPASS` | `ACL GENPASS [bits]` | A random password: hex of `bits` (default 256) strong random bits |
+| `ACL LOG` | `ACL LOG [count \| RESET]` | This node's latest ACL denials and failed AUTHs, newest first (count, reason, context, object, username, age-seconds, client-info, entry-id, timestamps); repeats within 60 s count on one entry; keeps 128 |
+| `ACL DRYRUN` | `ACL DRYRUN username command [arg ...]` | `OK`, or why the user may not run the command or touch a key, without running it |
 | `AUTH` | `AUTH [username] password` | Authenticate connection |
 
 ---
@@ -1486,7 +1709,7 @@ Transactions work at the connection level. WATCH implements optimistic locking -
 1. **Single database** -- `SELECT` returns an error. FerricStore is single-database.
 2. **Native TCP mode** -- clients start with `HELLO`/`STARTUP` on the native control lane.
 3. **No Lua scripting** -- `EVAL`/`EVALSHA` are not implemented. Use CAS, LOCK, and FETCH_OR_COMPUTE for atomic operations.
-4. **No blocking commands in embedded mode** -- `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `XREAD BLOCK`, and `XREADGROUP BLOCK` require native TCP or one isolated transport-gateway request. A gateway request owns its waiter until completion, caller cancellation, or its absolute deadline.
+4. **No blocking commands in embedded mode** -- `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD BLOCK`, and `XREADGROUP BLOCK` require native TCP or one isolated transport-gateway request. A gateway request owns its waiter until completion, caller cancellation, or its absolute deadline.
 5. **Probabilistic structures are built-in** -- available without an external module. BF, CF, CMS, TopK, TDigest are all native.
 6. **CAS is a native command** -- available as a direct compare-and-swap command. WATCH/MULTI/EXEC is also supported.
 8. **FETCH_OR_COMPUTE** -- built-in cache stampede protection.

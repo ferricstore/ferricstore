@@ -422,7 +422,7 @@ defmodule Ferricstore.Flow.LMDBWriter.ProjectionOps do
       case flow_state_projection_key(op) do
         {:ok, state_key} ->
           case Map.fetch!(winners, state_key) do
-            {^index, _winner, _rank} -> [op | acc]
+            {^index, winner, _rank} -> [winner | acc]
             {_other_index, _winner, _rank} -> acc
           end
 
@@ -433,11 +433,28 @@ defmodule Ferricstore.Flow.LMDBWriter.ProjectionOps do
     retain_projection_winners(rest, winners, index + 1, acc)
   end
 
-  defp preferred_projection({old_index, old_op, old_rank}, {new_index, new_op, new_rank}) do
-    if new_rank >= old_rank,
-      do: {new_index, new_op, new_rank},
-      else: {old_index, old_op, old_rank}
+  defp preferred_projection(
+         {_old_index, old_op, old_rank} = old,
+         {_new_index, new_op, new_rank} = new
+       ) do
+    {index, op, rank} = if new_rank >= old_rank, do: new, else: old
+
+    if full_projection?(old_op) or full_projection?(new_op),
+      do: {index, full_projection(op), rank},
+      else: {index, op, rank}
   end
+
+  defp full_projection?({:project_flow_state_from_source, _state_key}), do: true
+  defp full_projection?({:project_flow_state_from_source, _state_key, _version}), do: true
+  defp full_projection?(_query_only), do: false
+
+  defp full_projection({:project_flow_query_state_from_source, state_key}),
+    do: {:project_flow_state_from_source, state_key}
+
+  defp full_projection({:project_flow_query_state_from_source, state_key, version}),
+    do: {:project_flow_state_from_source, state_key, version}
+
+  defp full_projection(full), do: full
 
   # One projection per state key: the highest expected version, which the
   # source reaches once it has published. A versionless full projection (what a
@@ -445,6 +462,10 @@ defmodule Ferricstore.Flow.LMDBWriter.ProjectionOps do
   # A Flow deleted and created again under the same id starts over at version
   # 1, and an earlier incarnation's projection (one drained late from the
   # outbox, say) expects a version the source never reaches again.
+  # A query-only projection refreshes only the query row, so a winner that is
+  # one is projected in full when it replaces a full projection: what the full
+  # one would have changed, such as deleting a terminal row a rewind left,
+  # would otherwise never reach LMDB.
   defp projection_rank({:project_flow_state_from_source, _state_key}), do: {4, 0, 1}
 
   defp projection_rank({:project_flow_state_from_source, _state_key, expected_version}),
@@ -964,6 +985,61 @@ defmodule Ferricstore.Flow.LMDBWriter.ProjectionOps do
 
           {:ok, acc}
         end
+    end
+  end
+
+  # Apply builds a raw cleanup, such as a hibernation demotion, from the active
+  # reverse row it reads in LMDB before the writer flushes the work queued
+  # ahead of it, and a dirty-projection reconcile can rewrite the row in
+  # between. When the row has moved on, compare against it as this batch finds
+  # it and delete the active rows it lists; the raw ops that follow then still
+  # replace every row the Flow has.
+  defp expand_raw_active_reverse_compare(path, {:compare, reverse_key, expected} = op, acc) do
+    current =
+      case Map.fetch(acc.active_reverse_values, reverse_key) do
+        {:ok, nil} -> :not_found
+        {:ok, value} -> {:ok, value}
+        :error -> Ferricstore.Flow.LMDB.get(path, reverse_key)
+      end
+
+    case current do
+      {:ok, ^expected} ->
+        {:ok, prepend_ops(acc, [op])}
+
+      {:ok, value} when is_binary(value) ->
+        rebase_raw_active_reverse_compare(path, op, [expected, value], acc)
+
+      :not_found ->
+        rebase_raw_active_reverse_compare(path, op, [expected], acc)
+
+      {:error, _reason} = error ->
+        error
+
+      invalid ->
+        {:error, {:invalid_active_index_reverse_read, invalid}}
+    end
+  end
+
+  defp rebase_raw_active_reverse_compare(
+         path,
+         {:compare, reverse_key, _expected} = op,
+         values,
+         acc
+       ) do
+    case Enum.find_value(values, &active_reverse_value_owner(reverse_key, &1)) do
+      {:ok, state_key} -> maybe_expand_stale_active_delete(path, state_key, acc)
+      nil -> {:ok, prepend_ops(acc, [op])}
+    end
+  end
+
+  defp active_reverse_value_owner(reverse_key, reverse_value) do
+    with {:ok, {_active_keys, {lane_key, lane_member, _lane_score}}} <-
+           Ferricstore.Flow.LMDB.decode_active_index_reverse_metadata(reverse_value),
+         {:ok, state_key} <-
+           Ferricstore.Flow.LMDB.active_reverse_owner(reverse_key, lane_key, lane_member) do
+      {:ok, state_key}
+    else
+      _unknown_owner -> nil
     end
   end
 
@@ -1865,6 +1941,13 @@ defmodule Ferricstore.Flow.LMDBWriter.ProjectionOps do
 
       {:ok, acc}
     end
+  end
+
+  def expand_path_op(path, {:compare, key, expected} = op, acc)
+      when is_binary(key) and is_binary(expected) do
+    if String.starts_with?(key, Ferricstore.Flow.LMDB.active_by_state_global_prefix()),
+      do: expand_raw_active_reverse_compare(path, op, acc),
+      else: {:ok, prepend_ops(acc, [op])}
   end
 
   def expand_path_op(_path, {:delete, key} = op, acc) when is_binary(key),

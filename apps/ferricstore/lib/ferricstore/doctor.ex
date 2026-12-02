@@ -22,10 +22,12 @@ defmodule Ferricstore.Doctor do
     "ALL" => :all,
     "BITCASK" => :bitcask,
     "BLOB_REFS" => :blob_refs,
-    "FLOW_LMDB" => :flow_lmdb
+    "FLOW_LMDB" => :flow_lmdb,
+    "PROB_FILES" => :prob_files
   }
+  @max_reported_missing_prob_keys 100
 
-  @type scope :: :bitcask | :blob_refs | :flow_lmdb
+  @type scope :: :bitcask | :blob_refs | :flow_lmdb | :prob_files
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -345,6 +347,32 @@ defmodule Ferricstore.Doctor do
     }
   end
 
+  # Bloom, Cuckoo, Count-Min and Top-K keys whose file this node lost: they
+  # answer errors here until deleted. Scans every type marker, so it is not
+  # among the default scopes (START CHECK runs it as a background job).
+  defp run_scope_check(ctx, :prob_files) do
+    shard_metrics = Enum.map(shard_indexes(ctx), &prob_files_shard_metrics(ctx, &1))
+    missing = sum_metric(shard_metrics, "missing_files")
+    status = if missing == 0, do: "ok", else: "error"
+
+    %{
+      "scope" => "prob_files",
+      "status" => status,
+      "message" =>
+        if(missing == 0,
+          do: "every probabilistic key has its file",
+          else:
+            "#{missing} probabilistic key(s) lost their file on this node; " <>
+              "delete and recreate them"
+        ),
+      "metrics" => %{
+        "shards" => shard_metrics,
+        "total_prob_keys" => sum_metric(shard_metrics, "prob_keys"),
+        "total_missing_files" => missing
+      }
+    }
+  end
+
   defp run_scope_check(ctx, :blob_refs) do
     shard_metrics = Enum.map(shard_indexes(ctx), &blob_shard_metrics(ctx, &1))
 
@@ -449,6 +477,20 @@ defmodule Ferricstore.Doctor do
       "data_files" => count_files(shard_path, ["*.log", "*.seg", "*.data", "*.hint"]),
       "data_bytes" => sum_file_bytes(shard_path, ["*.log", "*.seg", "*.data", "*.hint"])
     }
+  end
+
+  defp prob_files_shard_metrics(ctx, shard_index) do
+    {count, missing} = Ferricstore.ProbRepair.missing_files(ctx, shard_index)
+    keys = missing |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+
+    %{
+      "shard" => shard_index,
+      "prob_keys" => count,
+      "missing_files" => length(keys),
+      "missing_keys" => Enum.take(keys, @max_reported_missing_prob_keys)
+    }
+  rescue
+    ArgumentError -> %{"shard" => shard_index, "prob_keys" => nil, "missing_files" => 0}
   end
 
   defp blob_shard_metrics(ctx, shard_index) do

@@ -78,10 +78,20 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         end
       end
 
-      defp zset_index_put(
+      # A sorted-set member write wakes the key's BZPOPMIN/BZPOPMAX/BZMPOP
+      # waiters once the entry is published, as a list push does: one waiter
+      # per entry, which passes the wake-up on if members remain after its pop.
+      defp zset_index_put(state, redis_key, <<"Z:", _rest::binary>> = key, value) do
+        queue_sorted_set_wake(redis_key)
+        zset_score_index_put(state, redis_key, key, value)
+      end
+
+      defp zset_index_put(_state, _redis_key, _key, _value), do: :ok
+
+      defp zset_score_index_put(
              %{zset_score_index_name: index, zset_score_lookup_name: lookup},
              redis_key,
-             <<"Z:", _rest::binary>> = key,
+             key,
              value
            )
            when index != nil and lookup != nil do
@@ -96,7 +106,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         :ok
       end
 
-      defp zset_index_put(_state, _redis_key, _key, _value), do: :ok
+      defp zset_score_index_put(_state, _redis_key, _key, _value), do: :ok
 
       defp zset_index_delete(
              %{zset_score_index_name: index, zset_score_lookup_name: lookup},
@@ -121,9 +131,21 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
       defp zset_index_delete(_state, _redis_key, _key), do: :ok
 
       defp queue_zset_index_put_after_flush(
-             %{zset_score_index_name: index, zset_score_lookup_name: lookup} = state,
+             state,
              redis_key,
              <<"Z:", _rest::binary>> = key,
+             value
+           ) do
+        queue_sorted_set_wake(redis_key)
+        queue_zset_score_index_put_after_flush(state, redis_key, key, value)
+      end
+
+      defp queue_zset_index_put_after_flush(_state, _redis_key, _key, _value), do: :ok
+
+      defp queue_zset_score_index_put_after_flush(
+             %{zset_score_index_name: index, zset_score_lookup_name: lookup} = state,
+             redis_key,
+             key,
              value
            )
            when index != nil and lookup != nil do
@@ -137,7 +159,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         :ok
       end
 
-      defp queue_zset_index_put_after_flush(_state, _redis_key, _key, _value), do: :ok
+      defp queue_zset_score_index_put_after_flush(_state, _redis_key, _key, _value), do: :ok
 
       defp queue_zset_index_delete_after_flush(
              %{zset_score_index_name: index, zset_score_lookup_name: lookup},
@@ -243,7 +265,12 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
 
       defp queue_zset_index_ready_empty_after_flush(_state, _redis_key), do: :ok
 
-      defp queue_zset_index_new_put_after_flush(
+      defp queue_zset_index_new_put_after_flush(state, redis_key, member, score) do
+        queue_sorted_set_wake(redis_key)
+        queue_zset_score_index_new_put_after_flush(state, redis_key, member, score)
+      end
+
+      defp queue_zset_score_index_new_put_after_flush(
              %{zset_score_index_name: index, zset_score_lookup_name: lookup} = state,
              redis_key,
              member,
@@ -257,7 +284,17 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         :ok
       end
 
-      defp queue_zset_index_new_put_after_flush(_state, _redis_key, _member, _score), do: :ok
+      defp queue_zset_score_index_new_put_after_flush(_state, _redis_key, _member, _score),
+        do: :ok
+
+      defp queue_sorted_set_wake(redis_key) do
+        pending = Process.get(:sm_pending_list_push_notifications, [])
+
+        unless List.keymember?(pending, redis_key, 0),
+          do: queue_list_push_notification(redis_key, 1)
+
+        :ok
+      end
 
       defp zset_index_clear(
              %{zset_score_index_name: index, zset_score_lookup_name: lookup},
@@ -1251,9 +1288,21 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         destination_path = prob_store_canonical_path(store, destination, extension)
         create_path = pending_prob_create_path(destination_path)
 
-        with :ok <- ensure_prob_lifecycle_dir(state, Path.dirname(destination_path)),
-             :ok <- copy_prob_lifecycle_sidecar(source_path, create_path, mode) do
-          record_pending_prob_lifecycle_create(create_path, destination_path)
+        if Ferricstore.FS.exists?(source_path) do
+          with :ok <- ensure_prob_lifecycle_dir(state, Path.dirname(destination_path)),
+               :ok <- copy_prob_lifecycle_sidecar(source_path, create_path, mode) do
+            record_pending_prob_lifecycle_create(create_path, destination_path)
+            {:ok, destination_path}
+          end
+        else
+          # The source's file is lost on this node (`require_prob_file/3`): the
+          # key moves or copies as on every other replica, and the destination
+          # is damaged here as the source was.
+          Logger.error(
+            "StateMachine: #{mode} of #{inspect(source)} to #{inspect(destination)} " <>
+              "carries a missing #{extension} file on this node"
+          )
+
           {:ok, destination_path}
         end
       end
@@ -1767,10 +1816,88 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
 
       defp require_existing_prob_key(state, key, expected_type) do
         case classify_prob_key(state, key, expected_type) do
-          {:ok, status} when status in [:existing, :replay] -> :ok
-          {:ok, :missing} -> {:error, :enoent}
-          {:error, _reason} = error -> error
+          {:ok, :existing} ->
+            require_prob_file(
+              state,
+              prob_path(state, key, prob_extension(expected_type)),
+              expected_type,
+              key
+            )
+
+          {:ok, :replay} ->
+            :ok
+
+          {:ok, :missing} ->
+            {:error, :enoent}
+
+          {:error, _reason} = error ->
+            error
         end
+      end
+
+      # A key whose type marker exists but whose file this node lost (a disk
+      # fault, a file removed by hand) is damaged on this node only: the other
+      # replicas still have the file. Its writes answer an error here instead
+      # of stopping the shard's apply (which replay could not get past either),
+      # its reads already answer one, and this node asks for a copy from a
+      # replica (`Ferricstore.ProbRepair`); DEL or a snapshot install heals it
+      # too. Rebuilding an empty file would silently forget its members.
+      defp require_prob_file(state, path, type, key) do
+        if Ferricstore.FS.exists?(path) do
+          :ok
+        else
+          Logger.error(
+            "StateMachine: the #{prob_extension(type)} file of #{inspect(key)} is missing " <>
+              "at #{path}; the key answers errors on this node until it is restored"
+          )
+
+          Ferricstore.ProbRepair.request(Map.get(state, :shard_index), key, type)
+          {:error, lost_prob_file_message(type)}
+        end
+      end
+
+      # `{:prob_file_repair, key, type, id}` (`Ferricstore.ProbRepair`): every
+      # replica that has the key's file copies it aside as it is before this
+      # entry, and a replica that lost it installs such a copy from a peer.
+      # Only node-local files change, and the answer is `:ok` everywhere.
+      defp do_prob_file_repair(state, key, type, id) do
+        if Ferricstore.ProbRepair.valid_request?(key, type, id) and feature_level_12?(state) do
+          path = prob_path(state, key, prob_extension(type))
+
+          case classify_prob_key(state, key, type) do
+            {:ok, :existing} ->
+              if Ferricstore.FS.exists?(path) do
+                Ferricstore.ProbRepair.stage(state.data_dir, state.shard_index, id, path)
+              else
+                _ =
+                  Ferricstore.ProbRepair.fetch_and_install(
+                    state.data_dir,
+                    state.shard_index,
+                    id,
+                    current_ra_index() || 0,
+                    path,
+                    prob_extension(type)
+                  )
+              end
+
+            _missing_replayed_or_other_type ->
+              Ferricstore.ProbRepair.stage_none(state.data_dir, state.shard_index, id)
+          end
+        end
+
+        :ok
+      end
+
+      defp lost_prob_file_message(type) do
+        name =
+          case type do
+            :bloom -> "bloom filter"
+            :cuckoo -> "cuckoo filter"
+            :cms -> "count-min sketch"
+            :topk -> "top-k"
+          end
+
+        "ERR #{name} file is missing on this node; it is copied back from a replica that has it"
       end
 
       defp require_existing_prob_keys(state, keys, expected_type) do
@@ -1845,14 +1972,14 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
       end
 
       defp maybe_create_cms_merge_dst(
-             _state,
+             state,
              dst_path,
-             _dst_key,
+             dst_key,
              :existing,
              _width,
              _depth
            ) do
-        if Ferricstore.FS.exists?(dst_path), do: {:ok, dst_path}, else: {:error, :enoent}
+        with :ok <- require_prob_file(state, dst_path, :cms, dst_key), do: {:ok, dst_path}
       end
 
       defp maybe_create_cms_merge_dst(
@@ -2255,6 +2382,11 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
       defp normalize_prob_create_result({:error, _reason} = error), do: error
       defp normalize_prob_create_result(other), do: {:error, {:unexpected_prob_nif_result, other}}
 
+      # A command error the state machine answered itself (`require_prob_file/3`),
+      # not a file operation that failed.
+      defp normalize_prob_mutation_result(_operation, {:error, "ERR " <> _message} = error),
+        do: error
+
       defp normalize_prob_mutation_result(operation, {:error, reason} = error) do
         if prob_mutation_semantic_error?(operation, reason) do
           error
@@ -2306,8 +2438,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
       defp validate_bloom_auto_create_params(_invalid),
         do: {:error, :invalid_bloom_dimensions}
 
-      defp auto_create_bloom_if_needed(_state, path, _key, :existing, _validated_params) do
-        if Ferricstore.FS.exists?(path), do: {:ok, path}, else: {:error, :enoent}
+      defp auto_create_bloom_if_needed(state, path, key, :existing, _validated_params) do
+        with :ok <- require_prob_file(state, path, :bloom, key), do: {:ok, path}
       end
 
       defp auto_create_bloom_if_needed(_state, _path, _key, :missing, nil),
@@ -2379,8 +2511,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
       defp validate_cuckoo_auto_create_params(_invalid),
         do: {:error, :invalid_cuckoo_parameters}
 
-      defp auto_create_cuckoo_if_needed(_state, path, _key, :existing, _validated_params) do
-        if Ferricstore.FS.exists?(path), do: {:ok, path}, else: {:error, :enoent}
+      defp auto_create_cuckoo_if_needed(state, path, key, :existing, _validated_params) do
+        with :ok <- require_prob_file(state, path, :cuckoo, key), do: {:ok, path}
       end
 
       defp auto_create_cuckoo_if_needed(_state, _path, _key, :missing, nil),

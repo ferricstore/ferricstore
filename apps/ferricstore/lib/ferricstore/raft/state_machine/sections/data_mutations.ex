@@ -389,17 +389,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
             []
           else
             prefix = CompoundKey.set_prefix(redis_key)
-            cursor = deterministic_member_cursor({redis_key, seed})
 
-            case CompoundMemberIndex.member_slice(
-                   Map.get(state, :compound_member_index_name),
-                   shard_ets_state(state),
-                   prefix,
-                   cursor,
-                   pop_count,
-                   ExpiryContext.capture(),
-                   Process.get(:sm_pending_values, %{})
-                 ) do
+            case spop_select(state, redis_key, prefix, pop_count, seed) do
               {:ok, selected} ->
                 selected_delete_keys =
                   Enum.map(selected, &CompoundKey.set_member(redis_key, &1))
@@ -426,6 +417,60 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
             end
           end
         end
+      end
+
+      # Every replica pops the same members: the choice comes from the entry's
+      # Raft index. Below feature level 11 it is a hash of it read as a member
+      # name, which members sharing a prefix ("m1", "m2", ...) all sort after
+      # or before, so the pop took the set's first members. From level 11 it
+      # draws distinct ranks evenly over the set's members.
+      defp spop_select(state, redis_key, prefix, pop_count, seed) do
+        index = Map.get(state, :compound_member_index_name)
+        expiry_context = ExpiryContext.capture()
+        pending_values = Process.get(:sm_pending_values, %{})
+
+        if feature_level_11?(state) do
+          case CompoundMemberIndex.member_count(index, prefix) do
+            {:ok, count} ->
+              CompoundMemberIndex.members_at_ranks(
+                index,
+                shard_ets_state(state),
+                prefix,
+                random_ranks(count, pop_count, {redis_key, seed}),
+                expiry_context,
+                pending_values
+              )
+
+            :unavailable ->
+              :unavailable
+          end
+        else
+          CompoundMemberIndex.member_slice(
+            index,
+            shard_ets_state(state),
+            prefix,
+            deterministic_member_cursor({redis_key, seed}),
+            pop_count,
+            expiry_context,
+            pending_values
+          )
+        end
+      end
+
+      # `wanted` distinct ranks below `count`, sorted (Floyd's sampling), drawn
+      # from `seed` alone so every replica draws the same.
+      defp random_ranks(0, _wanted, _seed), do: []
+
+      defp random_ranks(count, wanted, seed) do
+        wanted = min(wanted, count)
+
+        (count - wanted)..(count - 1)//1
+        |> Enum.reduce(MapSet.new(), fn bound, picked ->
+          <<draw::unsigned-256>> = deterministic_member_cursor({seed, bound})
+          rank = rem(draw, bound + 1)
+          MapSet.put(picked, if(MapSet.member?(picked, rank), do: bound, else: rank))
+        end)
+        |> Enum.sort()
       end
 
       defp do_zpop(_state, _redis_key, count, _direction)
@@ -1200,7 +1245,9 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
         with {:ok, handler} <- compound_command_handler(redis_key, ast),
              :ok <- require_compound_command_level(state, ast),
              :ok <- check_fetch_or_compute_lock(state, redis_key, nil) do
-          run_compound_command(handler, ast, compound_command_store(state, handler))
+          with_bulk_apply_context(state, handler == Ferricstore.Commands.Expiry, fn state ->
+            run_compound_command(handler, ast, compound_command_store(state, handler))
+          end)
         end
       end
 
@@ -1223,9 +1270,11 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
         :exists?
       ]
 
-      # A TDIGEST digest is a plain value: its handler reads and writes the key
-      # itself, as the HyperLogLog handlers do (`build_string_value_store/1`).
-      defp compound_command_store(state, Ferricstore.Commands.TDigest) do
+      # A TDIGEST digest and a BITFIELD string are plain values: their handlers
+      # read and write the key itself, as the HyperLogLog handlers do
+      # (`build_string_value_store/1`).
+      defp compound_command_store(state, handler)
+           when handler in [Ferricstore.Commands.TDigest, Ferricstore.Commands.Bitfield] do
         value_store = build_string_value_store(state)
 
         state
@@ -1256,6 +1305,29 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
             do_compound_delete_prefix(state, redis_key, prefix)
           end,
           prob_file_lifecycle: :replicated
+        })
+      end
+
+      # EXPIRE and PERSIST rewrite a value with its new TTL or a collection's
+      # members with theirs, and a time already past deletes the key as DEL
+      # does. The members are read first, within the entry's member and byte
+      # bounds, as a one-command transaction reads them; past those the
+      # command is refused before a value is read.
+      defp compound_command_store(state, Ferricstore.Commands.Expiry) do
+        value_store = build_string_value_store(state)
+        store = compound_command_store(state, Ferricstore.Commands.Strings)
+        budget = :counters.new(2, [])
+        :counters.put(budget, 1, state.apply_context.compound_member_apply_budget)
+        :counters.put(budget, 2, state.apply_context.transaction_result_byte_budget)
+
+        Map.merge(store, %{
+          put: value_store.put,
+          level_5_writes?: feature_level_5?(state),
+          compound_scan: fn redis_key, prefix ->
+            materialize_then(state, fn ->
+              bounded_compound_scan(state, budget, redis_key, prefix, store)
+            end)
+          end
         })
       end
 
@@ -1303,6 +1375,71 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
         end)
       end
 
+      defp bounded_compound_scan(state, budget, redis_key, prefix, store) do
+        members = :counters.get(budget, 1)
+        bytes = :counters.get(budget, 2)
+
+        result =
+          if prefix == Ferricstore.Store.CompoundKey.zset_prefix(redis_key) and
+               zset_tree_path(state, redis_key) != nil do
+            # A tree holds members and scores only; its count bounds the read.
+            case store.compound_count.(redis_key, prefix) do
+              count when is_integer(count) and count > members ->
+                {:error, :collection_response_limit}
+
+              count when is_integer(count) ->
+                store.compound_scan.(redis_key, prefix)
+
+              failure ->
+                failure
+            end
+          else
+            data_path =
+              Ferricstore.Store.Shard.Compound.Promoted.promoted_store(state, redis_key) ||
+                state.shard_data_path
+
+            case state
+                 |> shard_ets_state()
+                 |> Ferricstore.Store.Shard.ETS.prefix_scan_entries_bounded(prefix, data_path, %{
+                   max_entries: members,
+                   max_bytes: bytes
+                 }) do
+              entries when is_list(entries) -> Enum.sort_by(entries, fn {field, _} -> field end)
+              limit_or_failure -> limit_or_failure
+            end
+          end
+
+        case result do
+          entries when is_list(entries) ->
+            :counters.sub(budget, 1, length(entries))
+            :counters.sub(budget, 2, scanned_bytes(entries))
+            entries
+
+          {:error, :collection_response_limit} ->
+            throw_compound_command_limit(state, :compound_member_apply_budget_exceeded)
+
+          {:error, :response_byte_limit} ->
+            throw_compound_command_limit(state, :transaction_result_byte_budget_exceeded)
+
+          failure ->
+            failure
+        end
+      end
+
+      defp scanned_bytes(entries) do
+        Enum.reduce(entries, 0, fn
+          {field, value}, total when is_binary(value) ->
+            total + byte_size(field) + byte_size(value)
+
+          {field, _value}, total ->
+            total + byte_size(field)
+        end)
+      end
+
+      defp throw_compound_command_limit(state, reason),
+        do:
+          throw({:compound_command_limit, Ferricstore.ErrorReasons.client_message(reason, state)})
+
       defp materializing_read(state, read) when is_function(read, 1),
         do: fn a -> materialize_then(state, fn -> read.(a) end) end
 
@@ -1338,6 +1475,9 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
           )
 
           {:error, "ERR internal error applying #{elem(ast, 0)}"}
+      catch
+        # A read past the entry's bounds (`bounded_compound_scan/5`).
+        :throw, {:compound_command_limit, message} -> {:error, message}
       end
 
       defp compound_command_handler(key, {:hdel, [key | fields]})
@@ -1386,7 +1526,32 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
            when is_binary(key) and is_list(src_keys) and src_keys != [] and is_list(opts),
            do: binaries_handler(src_keys, Ferricstore.Commands.TDigest)
 
+      defp compound_command_handler(key, {:pexpireat, key, expire_at_ms})
+           when is_binary(key) and is_integer(expire_at_ms),
+           do: {:ok, Ferricstore.Commands.Expiry}
+
+      defp compound_command_handler(key, {:pexpireat, key, expire_at_ms, flag})
+           when is_binary(key) and is_integer(expire_at_ms) do
+        if expire_flag?(flag),
+          do: {:ok, Ferricstore.Commands.Expiry},
+          else: {:error, "ERR invalid compound command"}
+      end
+
+      defp compound_command_handler(key, {:persist, key}) when is_binary(key),
+        do: {:ok, Ferricstore.Commands.Expiry}
+
+      defp compound_command_handler(key, {:bitfield, key, args})
+           when is_binary(key) and is_list(args),
+           do: binaries_handler(args, Ferricstore.Commands.Bitfield)
+
       defp compound_command_handler(_key, _ast), do: {:error, "ERR invalid compound command"}
+
+      defp expire_flag?(flag) when flag in [:nx, :xx, :gt, :lt], do: true
+
+      defp expire_flag?([_ | _] = flags),
+        do: Enum.all?(flags, &(&1 in [:nx, :xx, :gt, :lt]))
+
+      defp expire_flag?(_flag), do: false
 
       defp binaries_handler(values, handler) do
         if Enum.all?(values, &is_binary/1),
@@ -1418,6 +1583,14 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
         if feature_level_6?(state),
           do: :ok,
           else: {:error, "ERR this command requires cluster feature level 6"}
+      end
+
+      # PEXPIREAT, PERSIST and BITFIELD joined the entry at level 12.
+      defp require_compound_command_level(state, ast)
+           when elem(ast, 0) in [:pexpireat, :persist, :bitfield] do
+        if feature_level_12?(state),
+          do: :ok,
+          else: {:error, "ERR this command requires cluster feature level 12"}
       end
 
       defp require_compound_command_level(state, _ast), do: require_feature_level_4(state)
@@ -1458,6 +1631,38 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
         do:
           do_get(state, Ferricstore.Cluster.FeatureLevel.key(8)) ==
             Ferricstore.Cluster.FeatureLevel.marker()
+
+      defp feature_level_11?(state),
+        do:
+          do_get(state, Ferricstore.Cluster.FeatureLevel.key(11)) ==
+            Ferricstore.Cluster.FeatureLevel.marker()
+
+      defp feature_level_12?(state),
+        do:
+          do_get(state, Ferricstore.Cluster.FeatureLevel.key(12)) ==
+            Ferricstore.Cluster.FeatureLevel.marker()
+
+      # From feature level 11 an entry whose one command takes its members from
+      # stored data applies with the bulk bounds (`ApplyContext.bulk/1`); the
+      # state it returns keeps the replicated context.
+      defp with_bulk_apply_context(state, bulk_command?, fun) do
+        if bulk_command? and feature_level_11?(state) do
+          context = state.apply_context
+
+          case fun.(%{state | apply_context: Ferricstore.Raft.ApplyContext.bulk(context)}) do
+            {:error, reason, flushed} ->
+              {:error, reason, %{flushed | apply_context: context}}
+
+            {result, %{apply_context: _} = flushed} ->
+              {result, %{flushed | apply_context: context}}
+
+            other ->
+              other
+          end
+        else
+          fun.(state)
+        end
+      end
 
       # A key's TTL is stored on each of its members. From feature level 6 a
       # member written into a collection that has one takes it (its type key's

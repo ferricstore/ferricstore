@@ -19,6 +19,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   @retry_interval_ms 50
   @flush_drain_limit 16
+  @stop_enqueue_wait_ms 250
 
   @type entry :: %{
           required(:key) => binary(),
@@ -170,7 +171,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
         enqueue_overflow(instance_ctx, shard_index, projector, nil, entries)
 
       pid when is_pid(pid) ->
-        case Pending.reserve_pending(projector, length(entries)) do
+        case Pending.reserve_pending(projector, pid, length(entries)) do
           :ok ->
             case Pending.reserve_replay_range(projector, entries) do
               :ok ->
@@ -291,12 +292,34 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   @spec pending_count(map() | nil, non_neg_integer(), timeout()) ::
           {:ok, non_neg_integer()} | {:error, term()}
-  def pending_count(instance_ctx, shard_index, timeout \\ 1_000) do
+  def pending_count(instance_ctx, shard_index, timeout \\ 1_000),
+    do: call_pending(instance_ctx, shard_index, :pending_count, timeout)
+
+  @doc """
+  Whether history a reader of the indexes cannot see yet waits to be written:
+  in the queue, or in the overflow queue, where it waits while the queue is
+  full or the projector restarts. Tombstones of entries already removed do
+  not count.
+  """
+  @spec history_pending?(map() | nil, non_neg_integer(), timeout()) ::
+          {:ok, boolean()} | {:error, term()}
+  def history_pending?(instance_ctx, shard_index, timeout \\ 1_000) do
+    # Overflow first: the projector drains it into the queue, so in the other
+    # order an entry could move from the overflow queue between the two reads.
+    with {:ok, false} <- Pending.overflow_history_pending?(name(instance_ctx, shard_index)) do
+      case call_pending(instance_ctx, shard_index, :history_pending?, timeout) do
+        {:error, :not_started} -> {:ok, false}
+        result -> result
+      end
+    end
+  end
+
+  defp call_pending(instance_ctx, shard_index, request, timeout) do
     projector = name(instance_ctx, shard_index)
 
     case Process.whereis(projector) do
       nil -> {:error, :not_started}
-      _pid -> GenServer.call(projector, :pending_count, timeout)
+      _pid -> GenServer.call(projector, request, timeout)
     end
   catch
     :exit, reason -> {:error, {:pending_count_exit, reason}}
@@ -382,11 +405,17 @@ defmodule Ferricstore.Flow.HistoryProjector do
   @impl true
   def init(opts) do
     Process.flag(:priority, :low)
+    # terminate/2 hands unflushed history on when the supervisor stops us.
+    Process.flag(:trap_exit, true)
 
     shard_index = Keyword.fetch!(opts, :shard_index)
     shard_data_path = Keyword.fetch!(opts, :shard_data_path)
     instance_ctx = Keyword.get(opts, :instance_ctx)
     projector_name = name(instance_ctx, shard_index)
+    # Enqueuers reserve only on the counter of the projector they cast to, and
+    # until we register ours they use the overflow queue; so the counter a
+    # killed predecessor left counts only what went with it.
+    predecessor = Pending.predecessor_held(projector_name)
 
     recover_on_init? =
       Keyword.get(opts, :recover_on_init, true) or
@@ -405,10 +434,26 @@ defmodule Ferricstore.Flow.HistoryProjector do
         Config.default_max_pending_entries()
       )
 
+    _ = Pending.take_hand_over(projector_name, shard_data_path)
     pending_counter = :atomics.new(1, signed: true)
     Pending.register_pending_counter(projector_name, pending_counter, max_pending_entries)
     projected_index = projected_index(instance_ctx, shard_index, shard_data_path)
-    flushed_index = max(projected_index, Pending.replay_reservation_flushed_index(projector_name))
+
+    # Recovery published what the log holds, so what a projector killed while
+    # publishing had synced counts as flushed (see do_project/6).
+    logged_index =
+      if recover_on_init?,
+        do: Pending.replay_logged_index(projector_name, shard_data_path),
+        else: 0
+
+    flushed_index =
+      Enum.max([
+        projected_index,
+        Pending.replay_reservation_flushed_index(projector_name),
+        logged_index
+      ])
+
+    note_lost_history(projector_name, shard_index, shard_data_path, predecessor, flushed_index)
 
     state =
       Config.initial_state(
@@ -536,6 +581,10 @@ defmodule Ferricstore.Flow.HistoryProjector do
     {:reply, {:ok, state.pending_count}, state}
   end
 
+  def handle_call(:history_pending?, _from, state) do
+    {:reply, {:ok, Enum.any?(state.pending, &(not history_tombstone?(&1)))}, state}
+  end
+
   def handle_call({:enqueue, entries}, _from, state) do
     case Pending.reserve_pending(state, length(entries)) do
       :ok ->
@@ -557,9 +606,91 @@ defmodule Ferricstore.Flow.HistoryProjector do
   end
 
   @impl true
-  def terminate(_reason, state) do
-    Pending.unregister_pending_counter(Map.get(state, :projector_name))
+  def terminate(_reason, %{projector_name: projector} = state) do
+    hand_over_unflushed(state)
+    Pending.unregister_pending_counter(projector)
     :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  # A predecessor killed outright ran no terminate/2, so the history it held
+  # and had not written is gone from here. Raft replay writes it again on the
+  # node's next start, from where the history projected index stands, so that
+  # index must not pass it meanwhile: newer history is written, but counts as
+  # durable only after the restart.
+  defp note_lost_history(projector, shard_index, shard_data_path, {:ok, held}, flushed_index)
+       when held > 0 do
+    case Pending.replay_reservation_max_index(projector) do
+      reserved when is_integer(reserved) and reserved > flushed_index ->
+        floor = flushed_index + 1
+        :ok = Pending.mark_history_lost(projector, shard_data_path, floor)
+
+        :telemetry.execute(
+          [:ferricstore, :flow, :history_projector, :history_lost],
+          %{entries: held},
+          %{shard_index: shard_index, from_index: floor}
+        )
+
+        Logger.error(
+          "Flow history projector shard_#{shard_index} restarted after being killed with " <>
+            "history it had not written (#{held} entries, from Raft index #{floor}). Raft " <>
+            "writes it again when the node restarts; until then history on this shard is " <>
+            "not durable from that index, consistent history reads on it fail, and its " <>
+            "Raft log is not trimmed."
+        )
+
+      _written ->
+        :ok
+    end
+  end
+
+  defp note_lost_history(_projector, _shard_index, _shard_data_path, _none, _flushed_index),
+    do: :ok
+
+  # Unflushed history lives only in this process: its pending entries and the
+  # enqueue casts still in its mailbox. Raft replay does not bring them back,
+  # since applying a command again over the state it left writes no history,
+  # so they go to the overflow queue for the next projector of this shard to
+  # drain. Their row is taken before the counter is unregistered, so it drains
+  # ahead of anything enqueued from then on. (A node that stops closes WARaft
+  # first, which flushes us before we get here.)
+  defp hand_over_unflushed(state) do
+    projector = state.projector_name
+
+    with {:ok, sequence} <- Pending.append_overflow(projector, []) do
+      Pending.unregister_pending_counter(projector)
+      entries = Enum.reverse(state.pending, receive_enqueued(state))
+      Pending.hand_over(projector, state.shard_data_path, sequence, entries)
+    end
+  rescue
+    error ->
+      Logger.error(
+        "Flow history projector shard_#{state.shard_index}: unflushed history hand-over failed: #{inspect(error)}"
+      )
+  end
+
+  # Enqueuers reserve on the pending counter before they cast, so the counter
+  # tells how many entries are still on their way here.
+  defp receive_enqueued(state) do
+    deadline = System.monotonic_time(:millisecond) + @stop_enqueue_wait_ms
+    receive_enqueued(state, deadline, 0, [])
+  end
+
+  defp receive_enqueued(state, deadline, received, acc) do
+    expected = max(:atomics.get(state.pending_counter, 1) - state.pending_count, 0)
+
+    timeout =
+      if received < expected,
+        do: max(deadline - System.monotonic_time(:millisecond), 0),
+        else: 0
+
+    receive do
+      {:"$gen_cast", {:enqueue_reserved, entries}} ->
+        receive_enqueued(state, deadline, received + length(entries), [entries | acc])
+    after
+      timeout -> acc |> Enum.reverse() |> Enum.concat()
+    end
   end
 
   @impl true
@@ -901,13 +1032,170 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   defp flush_outstanding_request(state), do: state
 
+  # Crash tests fail the write here, before anything reaches the log, to keep
+  # history in the projector's memory: WARaft asks it to write at any time.
   defp do_project(
+         instance_ctx,
+         shard_index,
+         shard_data_path,
+         entries,
+         requested_index,
+         keydir_override
+       ) do
+    with :ok <-
+           Ferricstore.FaultInjection.maybe_pause(:before_flow_history_write, %{
+             shard_index: shard_index,
+             entries: entries
+           }) do
+      project_runs(
+        instance_ctx,
+        shard_index,
+        shard_data_path,
+        entries,
+        requested_index,
+        keydir_override
+      )
+    end
+  end
+
+  # Tombstone entries (`%{key: key, tombstone: true}`) delete a history entry
+  # from the log, so recovery, which reads the log again, leaves it deleted.
+  # Runs of them and of new entries are written in the order they came.
+  #
+  # Once the batch's last run is synced, the log holds the batch, and that is
+  # marked before publishing. A projector killed while publishing runs no
+  # terminate/2; its successor's recovery publishes what the log holds, and
+  # the mark tells it that this covers the batch's Raft index. Without it the
+  # successor could not reach that index until newer history came, and every
+  # flush failed meanwhile. An earlier run's sync does not count: the runs
+  # after it can hold more of the same index.
+  defp project_runs(
+         instance_ctx,
+         shard_index,
+         shard_data_path,
+         entries,
+         requested_index,
+         keydir_override
+       ) do
+    logged =
+      {name(instance_ctx, shard_index), shard_data_path,
+       max_projected_index(entries, requested_index)}
+
+    if Enum.any?(entries, &history_tombstone?/1) do
+      runs = Enum.chunk_by(entries, &history_tombstone?/1)
+      last = length(runs) - 1
+
+      runs
+      |> Enum.with_index()
+      |> Enum.reduce_while(:ok, fn {[first | _] = run, position}, :ok ->
+        run_logged = if position == last, do: logged
+
+        result =
+          if history_tombstone?(first) do
+            keydir = keydir_override || keydir(instance_ctx, shard_index)
+
+            append_history_tombstones(
+              instance_ctx,
+              shard_index,
+              shard_data_path,
+              keydir,
+              run,
+              run_logged
+            )
+          else
+            project_entries(
+              instance_ctx,
+              shard_index,
+              shard_data_path,
+              run,
+              nil,
+              keydir_override,
+              run_logged
+            )
+          end
+
+        if result == :ok, do: {:cont, :ok}, else: {:halt, result}
+      end)
+      |> case do
+        :ok ->
+          project_entries(
+            instance_ctx,
+            shard_index,
+            shard_data_path,
+            [],
+            requested_index,
+            keydir_override,
+            nil
+          )
+
+        error ->
+          error
+      end
+    else
+      project_entries(
+        instance_ctx,
+        shard_index,
+        shard_data_path,
+        entries,
+        requested_index,
+        keydir_override,
+        logged
+      )
+    end
+  end
+
+  defp mark_logged(nil), do: :ok
+  defp mark_logged({_projector, _shard_data_path, nil}), do: :ok
+
+  defp mark_logged({projector, shard_data_path, index}) do
+    case Pending.mark_replay_range_logged(projector, shard_data_path, index) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Flow history log mark not recorded: #{inspect(reason)}")
+        :ok
+    end
+  end
+
+  defp history_tombstone?(%{tombstone: true}), do: true
+  defp history_tombstone?(_entry), do: false
+
+  defp append_history_tombstones(
+         instance_ctx,
+         shard_index,
+         shard_data_path,
+         keydir,
+         tombstones,
+         logged
+       ) do
+    with {:ok, _file_id, file_path} <- history_append_file(shard_data_path, keydir),
+         :ok <-
+           Trim.append_tombstones(file_path, Enum.map(tombstones, & &1.key), %{
+             sync_history_log_before_publish:
+               &Storage.sync_history_log_before_publish(&1, fn -> mark_logged(logged) end)
+           }) do
+      clear_disk_pressure(instance_ctx, shard_index)
+      :ok
+    else
+      error ->
+        set_disk_pressure(instance_ctx, shard_index)
+        if match?({:error, _reason}, error), do: error, else: {:error, error}
+    end
+  rescue
+    error ->
+      set_disk_pressure(instance_ctx, shard_index)
+      {:error, {:history_projection_exception, error}}
+  end
+
+  defp project_entries(
          instance_ctx,
          shard_index,
          shard_data_path,
          [],
          requested_index,
-         _keydir_override
+         _keydir_override,
+         _logged
        ) do
     case requested_index do
       index when is_integer(index) and index >= 0 ->
@@ -925,13 +1213,14 @@ defmodule Ferricstore.Flow.HistoryProjector do
       {:error, {:history_projection_exception, error}}
   end
 
-  defp do_project(
+  defp project_entries(
          instance_ctx,
          shard_index,
          shard_data_path,
          entries,
          requested_index,
-         keydir_override
+         keydir_override,
+         logged
        ) do
     keydir = keydir_override || keydir(instance_ctx, shard_index)
 
@@ -942,7 +1231,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
          batch <- Enum.map(encoded_entries, &{&1.key, &1.value, &1.expire_at_ms}),
          {:ok, locations} <- Storage.append_batch(file_path, batch),
          :ok <- Storage.validate_locations(encoded_entries, locations),
-         :ok <- Storage.sync_history_log_before_publish(file_path) do
+         :ok <- Storage.sync_history_log_before_publish(file_path, fn -> mark_logged(logged) end) do
       clear_disk_pressure(instance_ctx, shard_index)
 
       with :ok <-
@@ -1228,9 +1517,12 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   def publish_projected_index(instance_ctx, shard_index, shard_data_path, index)
       when is_integer(index) and index >= 0 do
+    projector = name(instance_ctx, shard_index)
+
     index =
       index
-      |> min(Pending.overflow_publish_limit(name(instance_ctx, shard_index)))
+      |> min(Pending.overflow_publish_limit(projector))
+      |> min(Pending.lost_history_publish_limit(projector, shard_data_path))
       |> max(projected_index(instance_ctx, shard_index, shard_data_path))
 
     with :ok <- HistoryProjectedIndex.persist(shard_data_path, index) do

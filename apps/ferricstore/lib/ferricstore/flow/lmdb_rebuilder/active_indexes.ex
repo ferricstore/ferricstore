@@ -662,9 +662,8 @@ defmodule Ferricstore.Flow.LMDBRebuilder.ActiveIndexes do
         case {String.starts_with?(key, prefix), LMDB.decode_active_index_reverse_metadata(blob)} do
           {true, {:ok, {active_keys, {lane_key, lane_member, lane_score}}}}
           when lane_score in [-1, 0] ->
-            state_key = binary_part(key, byte_size(prefix), byte_size(key) - byte_size(prefix))
-
-            if valid_fifo_lane_reverse_owner?(state_key, lane_key, lane_member) do
+            with {:ok, state_key} <- LMDB.active_reverse_owner(key, lane_key, lane_member),
+                 true <- valid_fifo_lane_reverse_owner?(state_key, lane_key, lane_member) do
               row = %{
                 reverse_key: key,
                 state_key: state_key,
@@ -676,7 +675,7 @@ defmodule Ferricstore.Flow.LMDBRebuilder.ActiveIndexes do
 
               {:cont, {:ok, [row | acc]}}
             else
-              {:halt, {:error, {:fifo_lane_reverse_owner_mismatch, key}}}
+              _mismatch -> {:halt, {:error, {:fifo_lane_reverse_owner_mismatch, key}}}
             end
 
           {true, {:ok, {_active_keys, nil}}} ->

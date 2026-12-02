@@ -26,18 +26,21 @@ defmodule Ferricstore.Commands.NativeAstParser do
     EXPIRE PEXPIRE EXPIREAT PEXPIREAT TTL PTTL PERSIST EXPIRETIME PEXPIRETIME
     TYPE OBJECT MEMORY
     LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LTRIM LINDEX LSET LREM LINSERT LPOS
-    HGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HSET HSETNX HDEL HMGET
+    HGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HSET HMSET HSETNX HDEL HMGET
     HINCRBY HINCRBYFLOAT HRANDFIELD HSCAN HEXPIRE HPEXPIRE HTTL HPTTL HPERSIST
-    HEXPIRETIME HGETDEL HGETEX HSETEX
+    HEXPIRETIME HGETDEL HGETEX HSETEX HEXPIREAT HPEXPIREAT HPEXPIRETIME
     SADD SREM SMEMBERS SCARD SISMEMBER SMISMEMBER SRANDMEMBER SPOP SSCAN SINTERCARD
     ZADD ZINCRBY ZSCORE ZRANK ZREVRANK ZPOPMIN ZPOPMAX ZRANDMEMBER ZCOUNT
     ZRANGE ZREVRANGE ZRANGEBYSCORE ZREVRANGEBYSCORE ZSCAN ZREM ZMSCORE ZCARD
+    ZRANGEBYLEX ZREVRANGEBYLEX ZLEXCOUNT ZREMRANGEBYRANK ZREMRANGEBYSCORE ZREMRANGEBYLEX
     PFADD PFCOUNT
-    GETBIT SETBIT BITCOUNT BITPOS
-    XADD XLEN XRANGE XREVRANGE XTRIM XDEL XINFO XGROUP XREADGROUP XACK
+    GETBIT SETBIT BITCOUNT BITPOS BITFIELD BITFIELD_RO
+    XADD XLEN XRANGE XREVRANGE XTRIM XDEL XINFO XGROUP XREADGROUP XACK XPENDING
+    XCLAIM XAUTOCLAIM XSETID
     GEOADD GEOPOS GEODIST GEOHASH GEOSEARCH GEOSEARCHSTORE
-    BF.RESERVE BF.ADD BF.MADD BF.EXISTS BF.MEXISTS BF.CARD BF.INFO
-    CF.RESERVE CF.ADD CF.ADDNX CF.DEL CF.EXISTS CF.MEXISTS CF.COUNT CF.INFO
+    BF.RESERVE BF.ADD BF.MADD BF.INSERT BF.EXISTS BF.MEXISTS BF.CARD BF.INFO
+    CF.RESERVE CF.ADD CF.ADDNX CF.INSERT CF.INSERTNX CF.DEL CF.EXISTS CF.MEXISTS CF.COUNT
+    CF.INFO
     CMS.INITBYDIM CMS.INITBYPROB CMS.INCRBY CMS.QUERY CMS.MERGE CMS.INFO
     TOPK.RESERVE TOPK.ADD TOPK.INCRBY TOPK.QUERY TOPK.LIST TOPK.COUNT TOPK.INFO
     TDIGEST.CREATE TDIGEST.ADD TDIGEST.RESET TDIGEST.QUANTILE TDIGEST.CDF
@@ -97,7 +100,7 @@ defmodule Ferricstore.Commands.NativeAstParser do
   @list_arg_tags ~w(
     del exists mget mset msetnx lpush rpush lpushx rpushx lpos hset hdel hmget
     sadd srem smismember sinter sunion sdiff sdiffstore sinterstore sunionstore
-    zrem zmscore pfadd pfcount pfmerge publish pubsub
+    zrem zmscore pfadd pfcount pfmerge publish spublish pubsub
   )a
 
   @flow_option_specs %{
@@ -422,6 +425,12 @@ defmodule Ferricstore.Commands.NativeAstParser do
   defp make_ast("PSUBSCRIBE", :psubscribe, patterns), do: {:psubscribe, patterns}
   defp make_ast("PUNSUBSCRIBE", :punsubscribe, patterns), do: {:punsubscribe, patterns}
 
+  defp make_ast("SSUBSCRIBE", :ssubscribe, []),
+    do: {:ssubscribe, {:error, "ERR wrong number of arguments for 'ssubscribe' command"}}
+
+  defp make_ast("SSUBSCRIBE", :ssubscribe, channels), do: {:ssubscribe, channels}
+  defp make_ast("SUNSUBSCRIBE", :sunsubscribe, channels), do: {:sunsubscribe, channels}
+
   defp make_ast("BLPOP", :blpop, args), do: parse_blocking_pop(:blpop, args)
   defp make_ast("BRPOP", :brpop, args), do: parse_blocking_pop(:brpop, args)
 
@@ -520,7 +529,7 @@ defmodule Ferricstore.Commands.NativeAstParser do
   # Without a condition the form older releases parse; NX, XX, GT or LT adds
   # one (cluster feature level 5 inside MULTI, as does a TTL of 0).
   defp make_ast(_cmd, tag, [key, ttl | args])
-       when tag in ~w(hexpire hpexpire)a do
+       when tag in ~w(hexpire hpexpire hexpireat hpexpireat)a do
     case HashHelpers.parse_field_expire(Atom.to_string(tag), ttl, args) do
       {:ok, ttl, nil, fields} -> {tag, key, ttl, fields}
       {:ok, ttl, condition, fields} -> {tag, key, ttl, condition, fields}
@@ -529,7 +538,7 @@ defmodule Ferricstore.Commands.NativeAstParser do
   end
 
   defp make_ast(_cmd, tag, [key | args])
-       when tag in ~w(httl hpttl hpersist hexpiretime hgetdel)a do
+       when tag in ~w(httl hpttl hpersist hexpiretime hpexpiretime hgetdel)a do
     case HashHelpers.parse_field_list(args) do
       {:ok, fields} -> {tag, key, fields}
       {:error, _reason} = error -> {tag, key, error}
@@ -1304,13 +1313,14 @@ defmodule Ferricstore.Commands.NativeAstParser do
   defp extra_command_keys("BITOP", [_operation, destination | sources]),
     do: [destination | sources]
 
-  defp extra_command_keys("PUBLISH", [channel | _]), do: [channel]
+  defp extra_command_keys(cmd, [channel | _]) when cmd in ~w(PUBLISH SPUBLISH), do: [channel]
 
   defp extra_command_keys(cmd, channels)
-       when cmd in ~w(SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE), do: channels
+       when cmd in ~w(SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE SSUBSCRIBE SUNSUBSCRIBE),
+       do: channels
 
   defp extra_command_keys("PUBSUB", [subcmd | channels]) when is_binary(subcmd) do
-    if String.upcase(subcmd) == "NUMSUB", do: channels, else: []
+    if String.upcase(subcmd) in ["NUMSUB", "SHARDNUMSUB"], do: channels, else: []
   end
 
   defp extra_command_keys("FLOW.ATTRIBUTES", args), do: flow_partition_keys_or_global(args, 1)
@@ -1321,8 +1331,13 @@ defmodule Ferricstore.Commands.NativeAstParser do
   defp extra_command_keys("WATCH", keys), do: keys
   defp extra_command_keys("BLPOP", args), do: drop_last(args)
   defp extra_command_keys("BRPOP", args), do: drop_last(args)
+  defp extra_command_keys("BZPOPMIN", args), do: drop_last(args)
+  defp extra_command_keys("BZPOPMAX", args), do: drop_last(args)
 
   defp extra_command_keys("BLMPOP", [_timeout, count | rest]),
+    do: take_count(rest, parse_int(count))
+
+  defp extra_command_keys("BZMPOP", [_timeout, count | rest]),
     do: take_count(rest, parse_int(count))
 
   defp extra_command_keys("XREAD", args), do: xread_keys(args)
@@ -1332,7 +1347,10 @@ defmodule Ferricstore.Commands.NativeAstParser do
   end
 
   defp extra_command_keys("XREADGROUP", _args), do: []
-  defp extra_command_keys("GEOSEARCHSTORE", [destination, source | _]), do: [destination, source]
+
+  defp extra_command_keys(cmd, [destination, source | _])
+       when cmd in ~w(GEOSEARCHSTORE ZRANGESTORE),
+       do: [destination, source]
 
   defp extra_command_keys(cmd, [key | _args]) when cmd in @extra_first_key_commands, do: [key]
   defp extra_command_keys(_cmd, _args), do: []
@@ -1799,7 +1817,7 @@ defmodule Ferricstore.Commands.NativeAstParser do
         parse_flow_read_options(tail, specs, [{:payload, true} | acc])
 
       {"VALUE", [value | tail]} ->
-        parse_flow_read_options(tail, specs, [{:values, [value]} | acc])
+        parse_flow_read_options(tail, specs, append_list_opt(:values, value, acc))
 
       {"PARTITIONS", [count | tail]} ->
         parse_flow_partitions(count, tail, specs, acc)
@@ -2263,10 +2281,17 @@ defmodule Ferricstore.Commands.NativeAstParser do
       auto? = String.upcase(partition) == "AUTO"
       item_width = create_many_item_width(mixed?, shared_payload?)
 
-      items =
-        parse_fixed_items(raw_items, item_width, &create_many_item(&1, mixed?, shared_payload?))
+      case parse_fixed_items(
+             raw_items,
+             item_width,
+             &create_many_item(&1, mixed?, shared_payload?)
+           ) do
+        items when is_list(items) ->
+          {:flow_create_many, if(mixed? or auto?, do: nil, else: partition), items, opts}
 
-      {:flow_create_many, if(mixed? or auto?, do: nil, else: partition), items, opts}
+        {:error, reason} ->
+          {:flow_create_many, partition, {:error, reason}}
+      end
     else
       {:error, reason} -> {:flow_create_many, partition, {:error, reason}}
       error -> {:flow_create_many, partition, error}
@@ -2279,8 +2304,11 @@ defmodule Ferricstore.Commands.NativeAstParser do
       mixed? = String.upcase(hd(raw_items)) == "MIXED"
       item_values = if mixed?, do: tl(raw_items), else: raw_items
       width = if mixed?, do: 4, else: 3
-      items = parse_fixed_items(item_values, width, &spawn_child_item(&1, mixed?))
-      {:flow_spawn_children, parent, items, opts}
+
+      case parse_fixed_items(item_values, width, &spawn_child_item(&1, mixed?)) do
+        items when is_list(items) -> {:flow_spawn_children, parent, items, opts}
+        {:error, reason} -> {:flow_spawn_children, parent, {:error, reason}}
+      end
     else
       {:error, reason} -> {:flow_spawn_children, parent, {:error, reason}}
       error -> {:flow_spawn_children, parent, error}
@@ -2354,13 +2382,38 @@ defmodule Ferricstore.Commands.NativeAstParser do
     |> String.replace("_", ".")
   end
 
-  defp split_items(args) do
-    case Enum.split_while(args, &(String.upcase(&1) != "ITEMS")) do
-      {_before, []} -> {:error, "ERR flow items are required"}
-      {before_items, [_items | raw_items]} when raw_items != [] -> {:ok, before_items, raw_items}
-      {_before, _} -> {:error, "ERR syntax error"}
+  # ITEMS ends the options only where an option name is expected, so an option
+  # value spelled "items" (a group, type, or attribute) stays a value.
+  defp split_items(args), do: split_items(args, [])
+
+  defp split_items([], _options), do: {:error, "ERR flow items are required"}
+
+  defp split_items([name | rest], options) do
+    case {String.upcase(name), rest} do
+      {"ITEMS", []} ->
+        {:error, "ERR syntax error"}
+
+      {"ITEMS", raw_items} ->
+        {:ok, Enum.reverse(options), raw_items}
+
+      {option, rest} ->
+        width = flow_option_value_count(option)
+
+        case Enum.split(rest, width) do
+          {values, tail} when length(values) == width ->
+            split_items(tail, Enum.reverse(values, [name | options]))
+
+          _short ->
+            {:error, "ERR syntax error"}
+        end
     end
   end
+
+  # Matches the option shapes parse_flow_options/3 reads.
+  defp flow_option_value_count(option) when option in ~w(ATTRIBUTE ATTRIBUTE_MERGE STATE_META),
+    do: 2
+
+  defp flow_option_value_count(_option), do: 1
 
   defp create_many_item_width(true, true), do: 2
   defp create_many_item_width(true, false), do: 3

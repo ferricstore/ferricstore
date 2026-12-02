@@ -32,7 +32,7 @@ Run one development node:
 docker run -p 6388:6388 -p 6380:6380 -p 6381:6381 \
   -e FERRICSTORE_PROTECTED_MODE=false \
   -v ferricstore_data:/data \
-  quay.io/ferricstore/ferricstore:0.12.15
+  quay.io/ferricstore/ferricstore:0.12.23
 ```
 
 Published SDKs connect to `ferric://127.0.0.1:6388`. The operations dashboard
@@ -54,7 +54,7 @@ protected mode enabled, bootstrap the first durable ACL user at
 The FQL1 query planner, schedules, governance primitives, and operations
 dashboard are included in this OSS repository and release image.
 
-| Area | Included in FerricStore OSS `0.12.15` |
+| Area | Included in FerricStore OSS `0.12.23` |
 | --- | --- |
 | Durable KV and data structures | Strings, hashes with field TTL, lists, sets, sorted sets, streams and consumer groups, Pub/Sub, transactions, blocking reads, bitmaps, HyperLogLog, GEO, Bloom and Cuckoo filters, Count-Min Sketch, TopK, and TDigest. |
 | FerricStore-native helpers | Compare-and-swap, fenced distributed locks, fixed-window rate limiting, cache-aside/stampede protection, key diagnostics, quotas, and cluster inspection. |
@@ -91,7 +91,7 @@ dashboard are included in this OSS repository and release image.
 ## Interfaces And Published SDKs
 
 The published SDKs use the same Ferric native protocol. Their current release
-lines are covered by the OSS server's `0.12.15` compatibility CI:
+lines are covered by the OSS server's `0.12.23` compatibility CI:
 
 | Interface | Package or module | Source |
 | --- | --- | --- |
@@ -108,12 +108,12 @@ All five native SDK release lines retain FerricStore `0.11.4` as their
 minimum server version and negotiate the Stream mode-34 producer fast path when
 the server advertises it. Native wire protocol v1 is unchanged.
 
-## Beta Status
+## Project Status
 
-FerricStore is currently a `0.x` beta release. The core durability path, Flow
-commands, precompiled NIFs, Docker image, and SDKs are published and usable, but
-public APIs, command details, operational defaults, and storage/projection
-internals may still change before `1.0`.
+FerricStore is a `0.x` beta and a young project: its first commit was in March
+2026, and a small team has shipped about 80 releases since. Public APIs, command
+details, operational defaults, and storage/projection internals may still
+change before `1.0`.
 
 Beta does not mean lightly tested. The project is thoroughly tested across the
 durability path, FerricFlow workflow commands, FQL1 and index lifecycle, durable
@@ -121,10 +121,29 @@ schedules, governance, Rust NIFs, storage behavior, security, dashboard/API
 surfaces, the embedded API, published SDK integration suites, restart/recovery,
 cluster/quorum behavior, benchmarks, and longer soak runs.
 
+What that means for adopting it today:
+
+- **Pin exact versions** of the server and SDKs, and test upgrades on your data
+  model. The [changelog](CHANGELOG.md) records each release.
+- **Upgrades are rolling.** Upgrade nodes one at a time. Behavior that older
+  releases would apply differently stays off until you raise the cluster's
+  feature level, so a mixed-version cluster applies every write the same way.
+  See [Upgrading a Cluster](guides/deployment.md#upgrading-a-cluster).
+- **SDKs are tested against servers.** Each SDK's CI runs its live suite
+  against a current server release; the Python, TypeScript, Go, and Elixir
+  SDKs also run it against the oldest supported server, `0.11.4`.
+- **Data can move out.** `FerricStore.export/1` and `FerricStore.restore/1`
+  copy every key, Flow, schedule, policy, and value between clusters; stop
+  writers first for a consistent copy. See
+  [Moving Data to Format 2](guides/deployment.md#moving-data-to-format-2).
+- **Benchmarks are the project's own.** [Benchmarks](docs/benchmarks.md) lists
+  the hardware and workload shapes, and the scripts live in the
+  [Python SDK](https://github.com/ferricstore/ferricstore-python) repository so
+  you can rerun them on your own hardware.
+
 Use it today for development, benchmarks, pilots, and controlled production
-experiments. For critical production workloads, pin exact versions, test
-upgrades on your data model, and expect compatibility guarantees to harden with
-the `1.0` release line.
+experiments. Expect compatibility guarantees to harden with the `1.0` release
+line.
 
 ## What Is A Flow?
 
@@ -133,8 +152,8 @@ A Flow is one durable workflow record:
 | Field | Meaning |
 | --- | --- |
 | `type` | Workflow or queue type, such as `email` or `order`. |
-| `id` | Application-defined Flow id. |
-| `partition_key` | Routing/co-location boundary required by bounded collection queries and FIFO lanes. |
+| `id` | Application-defined Flow id, up to 256 bytes. |
+| `partition_key` | Routing/co-location boundary required by bounded collection queries and FIFO lanes, up to 256 bytes. |
 | `state` | Current durable state, such as `queued`, `created`, or `charged`. |
 | `attributes` | Small indexed metadata for Flow query, stats, and dashboard filters. |
 | `state_meta` | Metadata retained independently for each logical state; one policy-selected key can be indexed. |
@@ -154,12 +173,218 @@ Queue workers usually process one state and complete/fail/retry. Workflow worker
 
 A long workflow does not need to live in one codebase or one workflow runtime. One service can claim `fraud_check`, another can claim `charge_card`, and another can claim `send_email`; the work moves by durable state transition instead of ad hoc queue messages, retry tables, and status tables.
 
+## Coming From Temporal
+
+FerricFlow is a durable state machine, not a durable-execution engine. Temporal
+records a workflow function's history and replays the function to rebuild its
+local variables. FerricFlow keeps one record per Flow with its current state
+and never replays code: a worker claims a state, runs that state's handler, and
+commits the handler's outcome. Any worker, in any SDK language, can then run
+the next state.
+
+The SDKs' registration API looks like Temporal's: workflow types, handlers,
+`start`, workers, and signals, and `ctx.step()` records an activity's result as
+Temporal records one. The difference is where a Flow resumes after a crash: at
+its last committed state, not inside a function. A handler can still run
+several activities in a row. Give each one a `ctx.step()` whose target is the
+handler's own state. If the worker dies between two steps, the handler runs
+again from the top: each committed step returns its stored result without
+running again, and the rest run for the first time. A step's name identifies its
+stored result, so give each call its own name, with the iteration in it inside a
+loop.
+
+### Answers to the usual concerns
+
+**"It is a young `0.x` project."** It is, and
+[Project Status](#project-status) says what that means and how to adopt it
+safely. The usual path is to pin exact versions, port one queue-shaped workflow,
+and run it beside Temporal.
+
+**"Every `await` becomes a named state."** Only the waits do. Consecutive
+activity calls stay in one handler as `ctx.step()` calls, as described above.
+A named state is needed only where the Flow waits for something (a timer, a
+signal, child Flows) or hands work to another service.
+
+**"Handlers can run more than once."** So do Temporal's: activities run at
+least once, and workflow code is replayed whenever a worker rebuilds its state.
+In FerricFlow a committed step never runs again and an outcome commits only
+once, because every commit is fenced by the claim's lease and fencing token.
+What can repeat is the activity a worker was running when it died. Give such
+calls an idempotency key, as Temporal recommends for activities, or record them
+in FerricStore's effect ledger (`FLOW.EFFECT.*`).
+
+**"It is new infrastructure: a Raft cluster on the BEAM."** It is one container
+image with no external database or broker. Run one node, or three for high
+availability. Operating it does not require Elixir; see
+[Running it](#running-it). A self-hosted Temporal cluster needs its services
+plus a database, and often Elasticsearch.
+
+**"You lose Temporal's tooling."** The operations dashboard replaces the
+Temporal UI, and the [`ferric` CLI](#command-line-tools) replaces the Temporal
+CLI. Tests skip time by passing an explicit current time to claims; see
+[Testing workflows](#testing-workflows). Replay debugging and replay tests are
+not needed; see [Why there is no replay](#why-there-is-no-replay).
+
+**"Fan-in is unproven in the TypeScript SDK."** Every SDK has it. A handler
+creates the children and parks the parent in one fenced command, then reads
+every child's result in one call:
+
+| SDK | Wait for children | Read their results |
+| --- | --- | --- |
+| TypeScript 0.15.0 | `waitForChildren()` | `ctx.flow.childResults()` |
+| Python 0.15.0 | `ctx.wait_for_children()` | `ctx.flow.child_results()` |
+| Go 0.14.0 | `WaitForChildren` | `WorkflowContext.ChildResults` |
+| Java 0.4.0 | `Outcomes.waitForChildren` | `ctx.childResults()` |
+| Elixir 0.14.0 | `Workflow.wait_for_children/4` | `Workflow.child_results/3` |
+
+Each SDK's CI runs a fan-out workflow against a live server on every change.
+Fan-in needs server `0.11.19` or newer.
+
+### Which one fits
+
+| Workload | Better fit |
+| --- | --- |
+| Queues, retries, and pipelines of a few steps | FerricFlow |
+| Processes whose steps run in different services or languages | FerricFlow |
+| Many short workflows that you query by state, attribute, or partition | FerricFlow |
+| Long functions that interleave many waits (timers, signals, child results) with loops and branching | Temporal |
+| Teams invested in Temporal Cloud or in tooling built around Temporal | Temporal |
+
+### Concepts
+
+| Temporal | FerricFlow |
+| --- | --- |
+| Workflow function | Workflow type with one handler per named state |
+| Activity call | Ordinary code in a handler; `ctx.step()` stores its result so a rerun of the handler does not call it again |
+| Local variables across `await` | Named values on the transition, read back with `ctx.value()` |
+| Child workflows, waiting for all of them | Child groups: the parent waits without a lease and reads `child_results` |
+| Signals | `FLOW.SIGNAL`: durable, idempotent, state-guarded, optionally moving the Flow |
+| Queries | `FLOW.GET` and FQL1 `FLOW.QUERY` |
+| Search attributes | Policy-indexed attributes, queried with FQL1 |
+| Durable timers and `sleep` | A transition with `run_at_ms` |
+| Retry policies | Type and state retry policies with backoff and exhaustion routing |
+| Activity heartbeats and timeouts | Leases with fencing tokens; a handler extends its lease with `extend_lease`, and TypeScript workers renew it automatically |
+| Workflow execution timeout | `MAX_ACTIVE_MS` |
+| Schedules and cron workflows | Durable cron, interval, and one-shot schedules with overlap and catch-up policies |
+| `continueAsNew` | Not needed: history is never replayed, and it is capped per Flow (100,000 events by default, oldest trimmed) |
+| `patched()` and workflow versioning | Not needed for code changes; keep a handler for every state that in-flight Flows can still be in |
+| Temporal UI and CLI | The operations dashboard and the [`ferric` CLI](https://github.com/ferricstore/command-line) |
+| Temporal cluster and its database | One FerricStore node, or three for high availability; no external database |
+
+### Why there is no replay
+
+Temporal keeps a workflow's progress in the function's local variables and call
+stack, which live only in a worker's memory. To rebuild them after a crash, or
+on another worker, it runs the function again against the event history. Most
+of Temporal's rules and tools exist because of that replay:
+
+- workflow code must be deterministic: no direct clock reads, random numbers,
+  or I/O;
+- changing code under running workflows needs `patched()` or versioning;
+- replay tests check that new code still matches old histories;
+- long histories need `continueAsNew`;
+- debugging a past run means replaying it.
+
+FerricFlow stores the progress itself. Every commit writes the Flow's state, its
+named values, and the results of its steps. A worker that picks a Flow up reads
+them; it never runs earlier code to rebuild them. So:
+
+- **Handlers are ordinary code.** They can read the clock, generate random ids,
+  and call services directly.
+- **New code applies to running Flows on their next claim.** Deploy it
+  whenever you like. Keep a handler for every state that running Flows can
+  still be in, and keep step names stable: a renamed step runs again.
+- **There is nothing to replay-test and no history to outgrow.** History is an
+  audit log; resuming a Flow never reads it.
+- **Debugging reads the record instead of rebuilding it.** History shows every
+  transition, retry and its error, signal, and child event. The Flow's current
+  values are one `FLOW.GET` away. After fixing a bug, rewind the Flow to an
+  earlier history event where it was waiting in a state (`FLOW.REWIND`, or
+  Rewind on the dashboard's Flow page). It returns to that event's state and
+  values, and the next claim runs the fixed code from there.
+
+### What porting costs
+
+- **The orchestration is rewritten, not ported.** Each wait (a timer, a
+  signal, child Flows) becomes a named state; consecutive activity calls stay in
+  one handler as steps. Activities stay ordinary functions.
+  The TypeScript SDK's
+  [`examples/tenant-sync.ts`](https://github.com/ferricstore/ferricstore-typescript/blob/main/examples/tenant-sync.ts)
+  ports a Temporal workflow that runs integrations in parallel, waits for all of
+  them, and branches twice on their results; the Temporal original is in the
+  file's header.
+- **Handler code runs at least once; committed outcomes apply once.** A worker
+  can stop after an activity ran but before its outcome was committed, so
+  activities need idempotency keys, as Temporal activities do. Every outcome is
+  fenced by the claim's lease and fencing token, so a stale or duplicate worker
+  cannot apply a second transition, and a step whose result was committed is
+  not run again.
+- **There is no replay history to outgrow.** History is an audit log, capped
+  per Flow and never replayed, so a long-running Flow does not slow down.
+  Requests are still bounded: 16 MB per native frame by default
+  (`native_max_frame_bytes`), and reads return payloads inline up to 64 KiB
+  (`flow_payload_return_max_bytes`). Keep large data in object storage and store
+  a reference in a named value.
+- **Start with one workflow.** Port a queue-shaped workflow first and run it
+  beside the existing ones; both systems can run side by side.
+
+### Running it
+
+FerricStore is one container image with no external database or broker. Run
+one node for development and small deployments, or three nodes for high
+availability (writes commit through a Raft quorum). Operating it does not
+require Elixir: configuration is environment variables, metrics are
+Prometheus-compatible, and the dashboard, health probes, and doctor diagnostics
+cover day-to-day operation. A few administrative actions, such as export and
+restore, are run as Elixir expressions through `bin/ferricstore rpc`; the
+[Deployment](guides/deployment.md) guide gives each one verbatim.
+
+### Testing workflows
+
+Test against a real single-node server rather than a mock: start the Docker
+image in CI and point the SDK at it.
+
+- Drive workers yourself with `run_once()` (`runOnce()` in TypeScript), which
+  claims one batch, runs it, and returns.
+- Pass activities into the function that defines the workflow, so tests can
+  give it fakes that record their calls.
+- Skip time instead of waiting. Claims accept an explicit current time, so a
+  test fires a one-hour timer immediately: create the TypeScript worker with
+  `nowMs`, or pass `now_ms` to Python's `claim_due()`.
+
+There is no equivalent of Temporal's replay test, because there is no replay
+determinism to protect; see [Why there is no replay](#why-there-is-no-replay).
+
+### Inspecting and debugging
+
+Every Flow keeps its history: each transition, retry, signal, child event, and
+terminal outcome. Read it with an SDK's `history()`, the dashboard's Flow page,
+or `ferric workflow history <id>`. The dashboard also shows a Flow's current
+state, values, lineage, and signals, and runs FQL1 queries across Flows.
+
 ## Command-Line Tools
 
-FerricStore ships operational Mix tasks for source checkouts and embedded
+The [`ferric` CLI](https://github.com/ferricstore/command-line) works against
+a running server over the native protocol. It is non-interactive, for terminals,
+scripts, and CI:
+
+```bash
+export FERRIC_URL=ferric://127.0.0.1:6388 FERRIC_USERNAME=operator FERRIC_PASSWORD_FILE=/run/secrets/ferric
+ferric workflow describe order-1
+ferric workflow history order-1
+ferric workflow query \
+  'FROM runs WHERE partition_key = @partition AND type = @type ORDER BY updated_at_ms DESC LIMIT 20 RETURN RECORDS' \
+  --param partition=tenant-a --param type=order
+ferric workflow schedule list
+```
+
+The CLI always authenticates, so it needs an ACL user with a password (see
+[Security](guides/security.md)). `ferric auth login` saves a profile instead of
+using environment variables.
+
+FerricStore also ships operational Mix tasks for source checkouts and embedded
 Elixir deployments. These tasks start and operate on the default local
-FerricStore application; they are not a standalone shell for a remote native
-TCP server. Use a published SDK or the operations dashboard for remote access.
+FerricStore application; they are not a shell for a remote server.
 
 | Task | Purpose |
 | --- | --- |
@@ -424,30 +649,50 @@ orders.worker(claim_values=["customer"]).run(handle_customer_step)
 
 ### Fanout
 
-A parent Flow can spawn child Flows. Children run independently with their own state, retries, leases, history, and terminal status; parent/child links are queryable later.
+A parent Flow can spawn child Flows and wait for them. Children run
+independently with their own state, retries, leases, history, and terminal
+status; parent/child links are queryable later.
 
 ```python
-from ferricstore import ChildSpec, WorkflowClient, transition
+from ferricstore import ChildSpec, WorkflowClient, complete
 
 client = WorkflowClient.from_url("ferric://127.0.0.1:6388")
 campaign = client.workflow(type="campaign", initial_state="dispatch")
 
 
 @campaign.state("dispatch")
-def dispatch(job):
-    job.flow.spawn_children(
+def dispatch(ctx):
+    # Creating the children and parking the parent is one fenced command.
+    # The parent holds no lease or worker while its children run.
+    ctx.wait_for_children(
         [
             ChildSpec(
-                id=f"device:{device_id}:cmd:{job.id}",
+                id=f"device:{device_id}:cmd:{ctx.id}",
                 type="device-command",
                 payload=device_id.encode(),
             )
             for device_id in device_ids
         ],
-        wait_state="done",
+        group_id="devices",
+        wait_state="waiting_for_devices",
+        success="devices_done",
+        failure="device_failed",
     )
-    return transition("waiting_for_children")
+
+
+@campaign.state("devices_done")
+def devices_done(ctx):
+    devices = ctx.flow.child_results("devices")
+    return complete(result=b"%d devices acknowledged" % len(devices.children))
 ```
+
+FerricStore moves the parent to `success` once every child is terminal
+(`wait="any"` resolves at the first completed child). By default the first
+failed child moves it to `failure` instead and cancels the children still
+running. `child_results()` returns each child's status and decoded result or
+error. Every SDK has the same pair; see
+[Answers to the usual concerns](#answers-to-the-usual-concerns) for their
+names and the first release of each that has them.
 
 ## Failure Model
 
@@ -564,7 +809,7 @@ FerricStore can also run inside an Elixir application.
 
 ```elixir
 # mix.exs
-{:ferricstore, "~> 0.12.15"}
+{:ferricstore, "~> 0.12.23"}
 ```
 
 ```elixir

@@ -37,6 +37,7 @@ defmodule Ferricstore.Flow.LMDBWriter do
   alias Ferricstore.Flow.LMDBFlushCoordinator
   alias Ferricstore.Flow.LMDBReplaySafeIndex
   alias Ferricstore.Flow.LMDBWriter.Config
+  alias Ferricstore.Raft.WARaftSegmentReader
 
   require Logger
 
@@ -561,6 +562,13 @@ defmodule Ferricstore.Flow.LMDBWriter do
         Outbox.clear_projection_dirty_generation(state, generation)
         {:noreply, state}
 
+      # The marker is put before the notification is sent, so a missing marker
+      # was cleared by a reconcile that read it, after the writes it covers.
+      # A burst queues one notification per refused enqueue behind that
+      # reconcile, and each would otherwise start another full replay.
+      Outbox.projection_dirty_marker(state) == :none ->
+        {:noreply, state}
+
       writer_suspended?(state) ->
         {:noreply, %{state | projection_dirty?: true}}
 
@@ -569,11 +577,15 @@ defmodule Ferricstore.Flow.LMDBWriter do
     end
   end
 
+  # A shard can ask once per Raft entry, and each persist syncs the marker file
+  # twice. The flush runs after the messages already waiting here, so the
+  # requests among them persist once instead of once each; the ops they cover
+  # were sent before them, so the flush still has those.
   def handle_cast({:persist_replay_safe, index}, state) when is_integer(index) and index >= 0 do
     requested_index = max(state.requested_index, index)
     publish_requested(state.instance_ctx, state.shard_index, requested_index)
 
-    {:noreply, maybe_flush_replay_safe_request(%{state | requested_index: requested_index})}
+    {:noreply, schedule_replay_safe_flush(%{state | requested_index: requested_index})}
   end
 
   def handle_cast(:suspend_without_flush, state) do
@@ -782,6 +794,10 @@ defmodule Ferricstore.Flow.LMDBWriter do
     end
   end
 
+  def handle_info(:flush_replay_safe, state) do
+    {:noreply, maybe_flush_replay_safe_request(%{state | replay_safe_flush_scheduled?: false})}
+  end
+
   # Spill copies ride along with the next flush but do not count as pending
   # projection work: retention and idle checks wait for that count to drain, and
   # a spilled row stays in the keydir until its copy is written.
@@ -848,6 +864,13 @@ defmodule Ferricstore.Flow.LMDBWriter do
 
   defp maybe_defer_timer_flush(state),
     do: Ferricstore.Flow.LMDBWriter.Timer.maybe_defer_timer_flush(state)
+
+  defp schedule_replay_safe_flush(%{replay_safe_flush_scheduled?: true} = state), do: state
+
+  defp schedule_replay_safe_flush(state) do
+    send(self(), :flush_replay_safe)
+    %{state | replay_safe_flush_scheduled?: true}
+  end
 
   defp maybe_flush_replay_safe_request(state) do
     case timer_flush_decision(state) do
@@ -1281,8 +1304,12 @@ defmodule Ferricstore.Flow.LMDBWriter do
          source_wait
        ) do
     with {:ok, ready_state} <- maybe_ensure_lmdb_ready(state, source_ops),
+         # A backlog reads many keys of each spilled apply-projection batch;
+         # decode each batch once per pass instead of once per key.
          {:ok, expanded_ops, projected_state} <-
-           ProjectionOps.expand_ops(ready_state, source_ops, source_wait),
+           WARaftSegmentReader.with_disk_batch_cache(fn ->
+             ProjectionOps.expand_ops(ready_state, source_ops, source_wait)
+           end),
          :ok <-
            Ferricstore.FaultInjection.maybe_pause(:before_flow_lmdb_flush_write, %{
              instance_name: projected_state.instance_name,

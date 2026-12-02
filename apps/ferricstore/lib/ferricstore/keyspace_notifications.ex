@@ -88,9 +88,22 @@ defmodule Ferricstore.KeyspaceNotifications do
     "zpopmax" => "z",
     "geoadd" => "z",
     "geosearchstore" => "z",
+    "zunionstore" => "z",
+    "zinterstore" => "z",
+    "zdiffstore" => "z",
+    "zrangestore" => "z",
+    "zremrangebyrank" => "z",
+    "zremrangebyscore" => "z",
+    "zremrangebylex" => "z",
     "xadd" => "t",
     "xdel" => "t",
     "xtrim" => "t",
+    "xsetid" => "t",
+    "xgroup-create" => "t",
+    "xgroup-destroy" => "t",
+    "xgroup-createconsumer" => "t",
+    "xgroup-delconsumer" => "t",
+    "xgroup-setid" => "t",
     "expired" => "x"
   }
 
@@ -140,6 +153,13 @@ defmodule Ferricstore.KeyspaceNotifications do
     "BLPOP" => "lpop",
     "BRPOP" => "rpop",
     "BLMPOP" => "lpop",
+    "LMPOP" => "lpop",
+    "SORT" => "sortstore",
+    "BITFIELD" => "setbit",
+    "BZPOPMIN" => "zpopmin",
+    "BZPOPMAX" => "zpopmax",
+    "BZMPOP" => "zpopmin",
+    "ZMPOP" => "zpopmin",
     "SADD" => "sadd",
     "SREM" => "srem",
     "SPOP" => "spop",
@@ -148,6 +168,7 @@ defmodule Ferricstore.KeyspaceNotifications do
     "SINTERSTORE" => "sinterstore",
     "SUNIONSTORE" => "sunionstore",
     "HSET" => "hset",
+    "HMSET" => "hset",
     "HSETNX" => "hset",
     "HDEL" => "hdel",
     "HINCRBY" => "hincrby",
@@ -156,6 +177,8 @@ defmodule Ferricstore.KeyspaceNotifications do
     "HGETDEL" => "hdel",
     "HEXPIRE" => "hexpire",
     "HPEXPIRE" => "hexpire",
+    "HEXPIREAT" => "hexpire",
+    "HPEXPIREAT" => "hexpire",
     "HPERSIST" => "hpersist",
     "ZADD" => "zadd",
     "ZREM" => "zrem",
@@ -166,9 +189,18 @@ defmodule Ferricstore.KeyspaceNotifications do
     "PFMERGE" => "pfmerge",
     "GEOADD" => "geoadd",
     "GEOSEARCHSTORE" => "geosearchstore",
+    "ZUNIONSTORE" => "zunionstore",
+    "ZINTERSTORE" => "zinterstore",
+    "ZDIFFSTORE" => "zdiffstore",
+    "ZRANGESTORE" => "zrangestore",
+    "ZREMRANGEBYRANK" => "zremrangebyrank",
+    "ZREMRANGEBYSCORE" => "zremrangebyscore",
+    "ZREMRANGEBYLEX" => "zremrangebylex",
     "XADD" => "xadd",
     "XDEL" => "xdel",
-    "XTRIM" => "xtrim"
+    "XTRIM" => "xtrim",
+    "XSETID" => "xsetid",
+    "XGROUP" => "xgroup"
   }
 
   # Results that mean the command changed nothing. Kept narrow: some commands
@@ -177,7 +209,8 @@ defmodule Ferricstore.KeyspaceNotifications do
   @zero_result_noop ~w(SETNX MSETNX DEL UNLINK EXPIRE PEXPIRE EXPIREAT PEXPIREAT
     PERSIST RENAMENX COPY HSETNX HDEL LPUSHX RPUSHX SADD SREM SMOVE ZREM LREM PFADD
     XDEL XTRIM)
-  @nil_result_noop ~w(GETDEL LPOP RPOP SPOP SET LMOVE RPOPLPUSH BLMOVE BLPOP BRPOP BLMPOP)
+  @nil_result_noop ~w(GETDEL LPOP RPOP SPOP SET LMOVE RPOPLPUSH BLMOVE BLPOP BRPOP BLMPOP LMPOP
+    BZPOPMIN BZPOPMAX BZMPOP ZMPOP)
   @empty_list_result_noop ~w(LPOP RPOP SPOP ZPOPMIN ZPOPMAX)
 
   @doc "Whether `notify-keyspace-events` turns any notifications on."
@@ -249,11 +282,24 @@ defmodule Ferricstore.KeyspaceNotifications do
   end
 
   defp notify_event(command, event, [destination | _rest], _result)
-       when command in ~w(SDIFFSTORE SINTERSTORE SUNIONSTORE GEOSEARCHSTORE PFMERGE),
+       when command in ~w(SDIFFSTORE SINTERSTORE SUNIONSTORE GEOSEARCHSTORE PFMERGE
+                           ZUNIONSTORE ZINTERSTORE ZDIFFSTORE ZRANGESTORE),
        do: notify_key(destination, event)
 
   defp notify_event("BITOP", event, [_operation, destination | _rest], _result),
     do: notify_key(destination, event)
+
+  # "xgroup-create", "xgroup-destroy", ... on the stream, as Redis names them;
+  # none when DESTROY, CREATECONSUMER or DELCONSUMER changed nothing (0).
+  defp notify_event("XGROUP", _event, [subcommand, key | _rest], result) do
+    name = String.downcase(subcommand)
+
+    unless result == 0 and name in ~w(destroy createconsumer delconsumer) do
+      notify_key(key, "xgroup-" <> name)
+    end
+
+    :ok
+  end
 
   # A blocking pop names the key it served in its reply.
   defp notify_event(command, event, _args, [key, _popped]) when command in ~w(BLPOP BRPOP),
@@ -267,13 +313,66 @@ defmodule Ferricstore.KeyspaceNotifications do
     end
   end
 
-  defp notify_event(command, _event, _args, _result) when command in ~w(BLPOP BRPOP BLMPOP),
-    do: :ok
+  # SORT ... STORE fires on its destination when it stored elements.
+  defp notify_event("SORT", event, args, count) when is_integer(count) and count > 0 do
+    case Ferricstore.Commands.Sort.store_destination(args) do
+      destination when is_binary(destination) -> notify_key(destination, event)
+      nil -> :ok
+    end
+  end
+
+  defp notify_event("SORT", _event, _args, _result), do: :ok
+
+  # BITFIELD fires when a SET or INCRBY ran (FAIL overflows answer nil).
+  defp notify_event("BITFIELD", event, [key | args], replies) when is_list(replies) do
+    case Ferricstore.Commands.Bitfield.parse(args, :write) do
+      {:ok, ops} ->
+        wrote? =
+          ops
+          |> Enum.zip(replies)
+          |> Enum.any?(fn {op, reply} -> elem(op, 0) != :get and reply != nil end)
+
+        if wrote?, do: notify_key(key, event), else: :ok
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp notify_event("BITFIELD", _event, _args, _result), do: :ok
+
+  defp notify_event("LMPOP", _event, args, [key, _popped]) do
+    case Ferricstore.Commands.Blocking.parse_lmpop_args(args) do
+      {:ok, _keys, :right, _count} -> notify_key(key, "rpop")
+      {:ok, _keys, :left, _count} -> notify_key(key, "lpop")
+      _invalid -> :ok
+    end
+  end
+
+  defp notify_event(command, _event, _args, _result)
+       when command in ~w(BLPOP BRPOP BLMPOP LMPOP),
+       do: :ok
+
+  # The sorted-set pops name the key they served in their reply; ZMPOP and
+  # BZMPOP fire the event of the side they popped.
+  defp notify_event(command, event, _args, [key, _member, _score])
+       when command in ~w(BZPOPMIN BZPOPMAX),
+       do: notify_key(key, event)
+
+  defp notify_event("ZMPOP", _event, [numkeys | rest], [key, _popped]),
+    do: notify_key(key, zmpop_event(numkeys, rest))
+
+  defp notify_event("BZMPOP", _event, [_timeout, numkeys | rest], [key, _popped]),
+    do: notify_key(key, zmpop_event(numkeys, rest))
+
+  defp notify_event(command, _event, _args, _result)
+       when command in ~w(BZPOPMIN BZPOPMAX BZMPOP ZMPOP),
+       do: :ok
 
   # The field TTL commands answer one code per field: 1 when they changed
   # its expiry, and for HEXPIRE 2 when a TTL of 0 deleted it.
   defp notify_event(command, event, [key | _rest], codes)
-       when command in ~w(HEXPIRE HPEXPIRE) and is_list(codes) do
+       when command in ~w(HEXPIRE HPEXPIRE HEXPIREAT HPEXPIREAT) and is_list(codes) do
     if 1 in codes, do: notify_key(key, event)
     if 2 in codes, do: notify_key(key, "hdel")
     :ok
@@ -363,5 +462,15 @@ defmodule Ferricstore.KeyspaceNotifications do
            nil -> false
            flag -> String.contains?(flags, flag)
          end)
+  end
+
+  # MIN or MAX follows the counted keys.
+  defp zmpop_event(numkeys, rest) do
+    with {count, ""} <- Integer.parse(numkeys),
+         where when is_binary(where) <- Enum.at(rest, count) do
+      if String.upcase(where) == "MAX", do: "zpopmax", else: "zpopmin"
+    else
+      _invalid -> "zpopmin"
+    end
   end
 end

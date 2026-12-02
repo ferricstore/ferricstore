@@ -23,6 +23,10 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
   # State reconciliation prefetches one composite reverse row per source.
   # Keep its entire page inside the projection admission bound.
   @state_page_size min(@batch_size, Limits.max_projection_page_records())
+  # State rows wait in a bounded window that is sorted by source location
+  # before it is cut into pages.
+  @state_window_rows 4_096
+  @state_window_bytes 8 * 1_024 * 1_024
   @max_reconcile_source_retries 2
   @default_history_projection_page_size 4_096
   @max_history_projection_page_size 65_536
@@ -843,16 +847,13 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
           )
 
         if prune_terminal_keydir? do
-          Enum.each(Enum.reverse(terminal_prunes), fn {key, record} ->
-            safe_prune_terminal_keydir_entry(
-              keydir,
-              shard_path,
-              shard_index,
-              key,
-              record,
-              instance_ctx
-            )
-          end)
+          prune_terminal_keydir_entries(
+            keydir,
+            shard_path,
+            shard_index,
+            Enum.reverse(terminal_prunes),
+            instance_ctx
+          )
         end
 
         %{
@@ -1967,16 +1968,50 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
     end
   end
 
-  defp reduce_state_entry_chunks(:"$end_of_table", acc, _reducer), do: {:ok, acc}
+  # A Flow owns several keydir rows, so a keydir page holds only a few state
+  # rows. Each reducer call is an LMDB commit that also reads every raft frame
+  # its rows came from, and one frame can hold hundreds of Flows. State rows
+  # are collected across keydir pages into a window, sorted by location, and
+  # handed over in full pages that share frames.
+  defp reduce_state_entry_chunks(page, acc, reducer),
+    do: reduce_state_entry_chunks(page, [], 0, 0, acc, reducer)
 
-  defp reduce_state_entry_chunks({entries, continuation}, acc, reducer) do
-    state_entries = Enum.filter(entries, &flow_state_entry?/1)
-    acc = if state_entries == [], do: acc, else: reducer.(state_entries, acc)
+  defp reduce_state_entry_chunks(:"$end_of_table", window, _count, _bytes, acc, reducer),
+    do: {:ok, reduce_state_window(window, acc, reducer)}
+
+  defp reduce_state_entry_chunks({entries, continuation}, window, count, bytes, acc, reducer) do
+    {window, count, bytes} =
+      Enum.reduce(entries, {window, count, bytes}, fn entry, {window, count, bytes} ->
+        if flow_state_entry?(entry),
+          do: {[entry | window], count + 1, bytes + state_entry_bytes(entry)},
+          else: {window, count, bytes}
+      end)
+
+    {window, count, bytes, acc} =
+      if count >= @state_window_rows or bytes >= @state_window_bytes,
+        do: {[], 0, 0, reduce_state_window(window, acc, reducer)},
+        else: {window, count, bytes, acc}
 
     with {:ok, page} <- safe_select_state_entry_page(continuation) do
-      reduce_state_entry_chunks(page, acc, reducer)
+      reduce_state_entry_chunks(page, window, count, bytes, acc, reducer)
     end
   end
+
+  defp reduce_state_window([], acc, _reducer), do: acc
+
+  defp reduce_state_window(window, acc, reducer) do
+    window
+    |> Enum.sort_by(&{elem(&1, 4), elem(&1, 5)})
+    |> Enum.chunk_every(@state_page_size)
+    |> Enum.reduce(acc, reducer)
+  end
+
+  defp state_entry_bytes({key, value, _expire_at_ms, _lfu, _fid, _off, _vsize})
+       when is_binary(value),
+       do: byte_size(key) + byte_size(value)
+
+  defp state_entry_bytes({key, _value, _expire_at_ms, _lfu, _fid, _off, _vsize}),
+    do: byte_size(key)
 
   defp safe_fix_keydir(keydir) do
     :ets.safe_fixtable(keydir, true)
@@ -2027,14 +2062,42 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
     end
   end
 
-  defp safe_prune_terminal_keydir_entry(
-         keydir,
-         shard_path,
-         shard_index,
-         key,
-         record,
-         instance_ctx
-       ) do
+  # Each row is checked on its own, then the apply-projection rows that passed
+  # are made durable in one call, which reads each Raft command's batch from
+  # disk once instead of once per row. If that call fails, each row is made
+  # durable on its own, so one bad row keeps only itself in the keydir.
+  defp prune_terminal_keydir_entries(keydir, shard_path, shard_index, prunes, instance_ctx) do
+    candidates =
+      Enum.flat_map(prunes, fn {key, record} ->
+        case prunable_terminal_keydir_row(
+               keydir,
+               shard_path,
+               shard_index,
+               key,
+               record,
+               instance_ctx
+             ) do
+          {:ok, row, current} -> [{key, row, current}]
+          :skip -> []
+        end
+      end)
+
+    rows_durable? =
+      ensure_apply_projection_rows_durable(
+        instance_ctx,
+        shard_index,
+        Enum.map(candidates, fn {_key, row, _current} -> row end)
+      ) == :ok
+
+    Enum.each(candidates, fn {key, row, current} ->
+      if rows_durable? or
+           ensure_apply_projection_row_durable(instance_ctx, shard_index, row) == :ok do
+        delete_pruned_terminal_row(keydir, shard_index, key, row, current, instance_ctx)
+      end
+    end)
+  end
+
+  defp prunable_terminal_keydir_row(keydir, shard_path, shard_index, key, record, instance_ctx) do
     version = Map.get(record, :version)
     incarnation = Map.get(record, :incarnation)
 
@@ -2044,9 +2107,17 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
            prune_terminal_keydir_record(row, shard_path, shard_index, key, instance_ctx),
          ^version <- Map.get(current, :version),
          ^incarnation <- Map.get(current, :incarnation),
-         true <- LMDB.terminal_state?(Map.get(current, :state)),
-         :ok <- ensure_apply_projection_row_durable(instance_ctx, shard_index, row),
-         true <- Ferricstore.Store.Keydir.delete_unchanged_source(keydir, row) do
+         true <- LMDB.terminal_state?(Map.get(current, :state)) do
+      {:ok, row, current}
+    else
+      _not_prunable -> :skip
+    end
+  rescue
+    ArgumentError -> :skip
+  end
+
+  defp delete_pruned_terminal_row(keydir, shard_index, key, row, current, instance_ctx) do
+    if Ferricstore.Store.Keydir.delete_unchanged_source(keydir, row) do
       track_pruned_binary_remove(row, shard_index, instance_ctx)
       KeydirSpill.request(instance_ctx, shard_index, keydir, current, key)
     end
@@ -2055,6 +2126,34 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
   rescue
     ArgumentError -> :ok
   end
+
+  defp ensure_apply_projection_rows_durable(%{data_dir: data_dir}, shard_index, rows)
+       when is_binary(data_dir) and is_integer(shard_index) and shard_index >= 0 do
+    refs =
+      for {key, _value, _expire_at_ms, _lfu, {:waraft_apply_projection, index}, _offset,
+           _value_size} <- rows,
+          is_binary(key) and is_integer(index) and index > 0,
+          do: {index, key}
+
+    case refs do
+      [] ->
+        :ok
+
+      [_ | _] ->
+        case Ferricstore.Raft.WARaftSegmentReader.ensure_apply_projection_entries_durable(
+               data_dir,
+               shard_index,
+               refs
+             ) do
+          {:ok, _removed} -> :ok
+          {:error, reason} -> {:error, {:source_not_durable, reason}}
+        end
+    end
+  rescue
+    error -> {:error, {:source_not_durable, error}}
+  end
+
+  defp ensure_apply_projection_rows_durable(_instance_ctx, _shard_index, _rows), do: :ok
 
   defp ensure_apply_projection_row_durable(
          %{data_dir: data_dir},
