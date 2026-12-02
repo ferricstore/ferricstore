@@ -473,6 +473,97 @@ defmodule Ferricstore.Flow.LMDBRebuilderTest do
              )
   end
 
+  for {deleted_count, added_count} <- [
+        {1, 1},
+        {2, 0},
+        {2, 2},
+        {0, 2},
+        {1, 0},
+        {0, 0},
+        {3, 0},
+        {3, 1}
+      ] do
+    @tag :resume_counter_case
+    test "one batch shares composite state for #{deleted_count} deletes and #{added_count} additions" do
+      deleted_count = unquote(deleted_count)
+      added_count = unquote(added_count)
+      instance = :resume_deleted_live_counter_probe
+      start_supervised!({LMDBFlushCoordinator, instance_name: instance, max_concurrent: 1})
+
+      data_dir =
+        Path.join(
+          System.tmp_dir!(),
+          "reconcile_deleted_live_#{System.unique_integer([:positive])}"
+        )
+
+      shard_path = Ferricstore.DataDir.shard_data_path(data_dir, 0)
+      lmdb_path = Ferricstore.Flow.LMDB.path(shard_path)
+      keydir = :ets.new(:reconcile_deleted_live_keydir, [:set])
+      ctx = %{name: instance, query_index_provider: ActiveCompositeProvider}
+
+      originals =
+        for index <- 1..3, do: active_record("original-#{index}", "shared-partition", index)
+
+      additions =
+        for index <- 1..added_count//1,
+            do: active_record("added-#{index}", "shared-partition", index + 10)
+
+      untouched = active_record("untouched", "another-partition", 20)
+
+      entry = fn record ->
+        encoded = Ferricstore.Flow.encode_record(record)
+        {Keys.state_key(record.id, record.partition_key), encoded, 0, 0, 7, 0, byte_size(encoded)}
+      end
+
+      on_exit(fn ->
+        Ferricstore.Flow.LMDB.release(lmdb_path)
+        File.rm_rf!(data_dir)
+      end)
+
+      true = :ets.insert(keydir, Enum.map([untouched | originals], entry))
+      assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+      deleted = Enum.take(originals, deleted_count)
+
+      for record <- deleted do
+        key = Keys.state_key(record.id, record.partition_key)
+        true = :ets.insert(keydir, {key, nil, 0, :flow_state_deleted, :deleted, 0, 0})
+      end
+
+      true = :ets.insert(keydir, Enum.map(additions, entry))
+      expected = 3 - deleted_count + added_count
+
+      for _pass <- 1..2 do
+        assert :ok = LMDBRebuilder.reconcile_shard(shard_path, keydir, 0, ctx, nil, nil, nil, nil)
+
+        for record <- deleted do
+          assert :not_found =
+                   Ferricstore.Flow.LMDB.get(
+                     lmdb_path,
+                     Keys.state_key(record.id, record.partition_key)
+                   )
+        end
+
+        assert {:ok, ^expected} =
+                 CompositeCounter.read(lmdb_path, ActiveCompositeProvider.definition(), nil, [
+                   "shared-partition"
+                 ])
+
+        assert {:ok, 1} =
+                 CompositeCounter.read(lmdb_path, ActiveCompositeProvider.definition(), nil, [
+                   "another-partition"
+                 ])
+
+        for record <- Enum.drop(originals, deleted_count) ++ additions ++ [untouched] do
+          assert {:ok, _} =
+                   Ferricstore.Flow.LMDB.get(
+                     lmdb_path,
+                     Keys.state_key(record.id, record.partition_key)
+                   )
+        end
+      end
+    end
+  end
+
   test "large composite reconciliation preserves every row and count across bounded pages" do
     unique = System.unique_integer([:positive])
 

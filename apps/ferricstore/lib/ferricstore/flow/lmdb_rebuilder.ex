@@ -707,11 +707,12 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
         end
 
         case deleted_state_projection_ops(lmdb_path, deleted_entries, query_index_definitions) do
-          {:ok, deleted_ops} ->
+          {:ok, deleted_ops, composite_cache} ->
             case rebuild_composite_projection_ops(
                    lmdb_path,
                    Enum.reverse(projected_records),
-                   query_index_definitions
+                   query_index_definitions,
+                   composite_cache
                  ) do
               {:ok, composite_ops} ->
                 finish.(
@@ -880,20 +881,23 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
     end
   end
 
-  defp deleted_state_projection_ops(_lmdb_path, [], _definitions), do: {:ok, []}
+  defp deleted_state_projection_ops(_lmdb_path, [], _definitions),
+    do: {:ok, [], CompositeProjection.new_cache()}
 
   defp deleted_state_projection_ops(lmdb_path, entries, definitions) when is_list(entries) do
-    Enum.reduce_while(entries, {:ok, []}, fn
+    # Every operation committed in this batch must see prior pending counter and
+    # reverse-row changes, including deletes before the live-row projection.
+    Enum.reduce_while(entries, {:ok, [], CompositeProjection.new_cache()}, fn
       {state_key, nil, 0, :flow_state_deleted, :deleted, _offset, _value_size},
-      {:ok, reversed_ops}
+      {:ok, reversed_ops, cache}
       when is_binary(state_key) ->
         case LMDB.get(lmdb_path, state_key) do
           :not_found ->
-            {:cont, {:ok, reversed_ops}}
+            {:cont, {:ok, reversed_ops, cache}}
 
           {:ok, query_row} when is_binary(query_row) ->
-            case deleted_state_projection_ops(lmdb_path, state_key, query_row, definitions) do
-              {:ok, ops} -> {:cont, {:ok, :lists.reverse(ops, reversed_ops)}}
+            case deleted_state_projection_ops(lmdb_path, state_key, query_row, definitions, cache) do
+              {:ok, ops, cache} -> {:cont, {:ok, :lists.reverse(ops, reversed_ops), cache}}
               {:error, _reason} = error -> {:halt, error}
             end
 
@@ -908,12 +912,12 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
         {:halt, {:error, {:invalid_deleted_state_projection_entry, invalid}}}
     end)
     |> case do
-      {:ok, reversed_ops} -> {:ok, Enum.reverse(reversed_ops)}
+      {:ok, reversed_ops, cache} -> {:ok, Enum.reverse(reversed_ops), cache}
       {:error, _reason} = error -> error
     end
   end
 
-  defp deleted_state_projection_ops(lmdb_path, state_key, query_row, definitions) do
+  defp deleted_state_projection_ops(lmdb_path, state_key, query_row, definitions, cache) do
     with {:ok, %{record: record}} <- QueryRowCodec.decode(query_row, state_key),
          {:ok, fixed_query_ops} <-
            ProjectionOps.stale_fixed_query_delete_ops(lmdb_path, state_key, nil),
@@ -921,15 +925,15 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
          {:ok, terminal_ops} <-
            TerminalProjection.cleanup_stale_terminal_ops(lmdb_path, state_key, record),
          {:ok, source_catalog_delete} <- source_catalog_delete_op(record, state_key),
-         {:ok, composite_ops} <-
-           stale_composite_delete_ops(lmdb_path, state_key, definitions) do
+         {:ok, composite_ops, cache} <-
+           stale_composite_delete_ops(lmdb_path, state_key, definitions, cache) do
       {:ok,
        [{:compare, state_key, query_row}, {:delete, state_key}] ++
          fixed_query_ops ++
          active_ops ++
          terminal_ops ++
          composite_ops ++
-         [source_catalog_delete]}
+         [source_catalog_delete], cache}
     else
       :error -> {:error, :invalid_deleted_state_projection}
       {:error, _reason} = error -> error
@@ -946,29 +950,29 @@ defmodule Ferricstore.Flow.LMDBRebuilder do
   defp source_catalog_delete_op(_record, _state_key),
     do: {:error, :invalid_deleted_state_source_catalog}
 
-  defp stale_composite_delete_ops(lmdb_path, state_key, definitions) do
+  defp stale_composite_delete_ops(lmdb_path, state_key, definitions, cache) do
     case CompositeProjection.remove(
            lmdb_path,
            state_key,
            definitions,
-           CompositeProjection.new_cache()
+           cache
          ) do
-      {:ok, ops, _cache} -> {:ok, ops}
+      {:ok, ops, cache} -> {:ok, ops, cache}
       {:error, _reason} = error -> error
       invalid -> {:error, {:invalid_deleted_state_composite_projection, invalid}}
     end
   end
 
-  defp rebuild_composite_projection_ops(_lmdb_path, _records, []), do: {:ok, []}
+  defp rebuild_composite_projection_ops(_lmdb_path, _records, [], _cache), do: {:ok, []}
 
-  defp rebuild_composite_projection_ops(lmdb_path, records, definitions) do
+  defp rebuild_composite_projection_ops(lmdb_path, records, definitions, cache) do
     state_keys = Enum.map(records, &elem(&1, 0))
 
     with {:ok, cache} <-
            CompositeProjection.prefetch_reverse_values(
              lmdb_path,
              state_keys,
-             CompositeProjection.new_cache()
+             cache
            ) do
       Enum.reduce_while(records, {:ok, [], cache}, fn
         {state_key, record, expire_at_ms}, {:ok, reversed_ops, cache} ->
