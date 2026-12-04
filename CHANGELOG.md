@@ -4,6 +4,17 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+## 0.12.24 - 2026-12-04
+
+- A node whose startup reconciliation deletes Flow states and projects live
+  ones on the same composite query counter in one LMDB batch now starts. Each
+  deletion built its counter updates from a fresh cache, and the live rows
+  began another, so two operations on one counter compared against the stored
+  value instead of the pending one; the batch failed with `compare_failed` and
+  startup refused the shard with `flow_lmdb_reconcile_unhealthy`. One composite
+  projection cache now carries across every deletion and the live rows of a
+  batch; the compare guards and the final health check are unchanged.
+
 - Apply drops the apply-projection cache entries of the keys an entry
   overwrites in one call per entry. Each overwritten key took the cache lock
   and updated its counters on its own, and on a standalone node every Flow
