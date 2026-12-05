@@ -54,7 +54,7 @@ jobs:
           - sdk: Python
             id: python
             repository: ferricstore/ferricstore-python
-            ref: 002b5fbb109ea3a2f4f34e64a97263926ee87985
+            ref: c24d2fa237fb33c7fa293232109131a1efa13a76
           - sdk: TypeScript
             id: typescript
             repository: ferricstore/ferricstore-typescript
@@ -62,7 +62,7 @@ jobs:
           - sdk: Elixir
             id: elixir
             repository: ferricstore/ferricstore-elixir
-            ref: 0460aa62d8ddef96cff8ad3a2d914289925df6e3
+            ref: 88cbab3d4482cae1c523ff336f38a755a175fc6a
           - sdk: Java
             id: java
             repository: ferricstore/ferricstore-java
