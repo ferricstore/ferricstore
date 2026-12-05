@@ -553,6 +553,9 @@ FERRICSTORE.KEY_INFO: {"key": "k", "args": ["k"]}
 0x0256 FLOW.LIMIT.LIST
 0x0257 FLOW.BUDGET.COMMIT
 0x0258 FLOW.BUDGET.RELEASE
+0x0259 FLOW.FORK
+0x025A FLOW.FORK.GET
+0x025B FLOW.FORK.CANCEL
 ```
 
 There are no compatibility opcodes for the former record-collection commands

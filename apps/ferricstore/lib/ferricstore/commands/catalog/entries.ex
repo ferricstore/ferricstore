@@ -558,6 +558,33 @@ defmodule Ferricstore.Commands.Catalog.Entries do
       summary: "Rewinds a workflow record to a previous history event."
     },
     %{
+      name: "flow.fork",
+      arity: -8,
+      flags: ["write"],
+      first_key: 1,
+      last_key: 1,
+      step: 1,
+      summary: "Copies a workflow record as of a history event into isolated fork runs."
+    },
+    %{
+      name: "flow.fork.get",
+      arity: 2,
+      flags: ["readonly"],
+      first_key: 0,
+      last_key: 0,
+      step: 0,
+      summary: "Summarizes a fork group's runs by arm."
+    },
+    %{
+      name: "flow.fork.cancel",
+      arity: -2,
+      flags: ["write"],
+      first_key: 0,
+      last_key: 0,
+      step: 0,
+      summary: "Cancels a fork group's runs that are not terminal."
+    },
+    %{
       name: "flow.query",
       arity: -3,
       flags: ["readonly"],

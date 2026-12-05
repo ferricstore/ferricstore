@@ -577,6 +577,9 @@ defmodule FerricStore do
   defdelegate flow_retention_cleanup(opts \\ []), to: FlowAPI
   defdelegate flow_purge_orphans(opts \\ []), to: FlowAPI
   defdelegate flow_rewind(id, opts), to: FlowAPI
+  defdelegate flow_fork(id, opts), to: FlowAPI
+  defdelegate flow_fork_get(group, opts \\ []), to: FlowAPI
+  defdelegate flow_fork_cancel(group, opts \\ []), to: FlowAPI
   defdelegate flow_list(type, opts \\ []), to: FlowAPI
   defdelegate flow_search(opts \\ []), to: FlowAPI
   defdelegate flow_attributes(type, opts \\ []), to: FlowAPI
