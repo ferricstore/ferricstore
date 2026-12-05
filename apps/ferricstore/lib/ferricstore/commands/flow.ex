@@ -154,6 +154,19 @@ defmodule Ferricstore.Commands.Flow do
     Ferricstore.Flow.rewind(flow_ctx(store), id, opts) |> normalize_result()
   end
 
+  def handle_ast({:flow_fork, id, opts}, store) when is_binary(id) and is_list(opts) do
+    Ferricstore.Flow.fork(flow_ctx(store), id, opts) |> normalize_result()
+  end
+
+  def handle_ast({:flow_fork_get, group, opts}, store) when is_binary(group) and is_list(opts) do
+    Ferricstore.Flow.fork_get(flow_ctx(store), group, opts) |> normalize_result()
+  end
+
+  def handle_ast({:flow_fork_cancel, group, opts}, store)
+      when is_binary(group) and is_list(opts) do
+    Ferricstore.Flow.fork_cancel(flow_ctx(store), group, opts) |> normalize_result()
+  end
+
   def handle_ast({:flow_query, %Ferricstore.Flow.Query.Request{} = request}, store) do
     case Ferricstore.Flow.Query.execute(flow_ctx(store), request) do
       {:error, %Ferricstore.Flow.Query.Error{} = error} ->

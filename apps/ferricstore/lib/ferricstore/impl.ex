@@ -583,6 +583,12 @@ defmodule FerricStore.Impl do
 
   def flow_retention_cleanup(ctx, opts \\ []), do: Ferricstore.Flow.retention_cleanup(ctx, opts)
   def flow_rewind(ctx, id, opts), do: Ferricstore.Flow.rewind(ctx, id, opts)
+  def flow_fork(ctx, id, opts), do: Ferricstore.Flow.fork(ctx, id, opts)
+  def flow_fork_get(ctx, group, opts \\ []), do: Ferricstore.Flow.fork_get(ctx, group, opts)
+
+  def flow_fork_cancel(ctx, group, opts \\ []),
+    do: Ferricstore.Flow.fork_cancel(ctx, group, opts)
+
   def flow_list(ctx, type, opts \\ []), do: Ferricstore.Flow.list(ctx, type, opts)
   def flow_search(ctx, opts \\ []), do: Ferricstore.Flow.search(ctx, opts)
   def flow_attributes(ctx, type, opts \\ []), do: Ferricstore.Flow.attributes(ctx, type, opts)

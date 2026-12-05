@@ -4,6 +4,19 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- `FLOW.FORK` copies a Flow as it stood at one of its history events into up to
+  100 isolated runs of a fork group's arm, leaving the source untouched
+  ([Flow fork](docs/flow-fork.md)). A fork has the type
+  `<type>#fork:<group>:<arm>`, lives in the partition `__flow_fork__:<group>`
+  and starts from the event's state, priority, payload, named values,
+  attributes and state metadata, with copied values, a copy of the source
+  type's policy and a TTL (default seven days). Claims of the source type never
+  see forks; `FLOW.CLAIM_DUE ... FORK_GROUP <group> ARM <arm>` claims one arm.
+  `FLOW.FORK.GET` summarizes a group by arm and `FLOW.FORK.CANCEL` closes it.
+  Forks are written as ordinary creates, so they need no feature level.
+  Native opcodes 0x0259-0x025B. Users can no longer create runs in a
+  `__flow_fork__:` partition or of a type containing `#fork:`.
+
 ## 0.12.24 - 2026-12-04
 
 - A node whose startup reconciliation deletes Flow states and projects live

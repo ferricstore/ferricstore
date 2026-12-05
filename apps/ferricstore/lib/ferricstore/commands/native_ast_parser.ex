@@ -176,7 +176,10 @@ defmodule Ferricstore.Commands.NativeAstParser do
       {"PARTITION", :partition_key, :partition},
       {"RETURN", :return, :binary},
       {"RECLAIM_EXPIRED", :reclaim_expired, :boolean},
-      {"RECLAIM_RATIO", :reclaim_ratio, :non_negative}
+      {"RECLAIM_RATIO", :reclaim_ratio, :non_negative},
+      {"FORK_GROUP", :fork_group, :binary},
+      {"ARM", :fork_arm, :binary},
+      {"FORK_ARM", :fork_arm, :binary}
     ],
     terminal: [
       {"FENCING", :fencing_token, :non_negative},
@@ -229,6 +232,21 @@ defmodule Ferricstore.Commands.NativeAstParser do
       {"TTL", :ttl_ms, {:positive, :ttl_ms}},
       {"NOW", :now_ms, :non_negative},
       {"PARTITION", :partition_key, :partition}
+    ],
+    fork: [
+      {"TO_EVENT", :to_event, :binary},
+      {"GROUP", :group, :binary},
+      {"ARM", :arm, :binary},
+      {"COUNT", :count, {:positive, :count}},
+      {"EXPECTED_VERSION", :expected_version, :non_negative},
+      {"RUN_AT", :run_at_ms, :non_negative},
+      {"TTL", :ttl_ms, {:positive, :ttl_ms}},
+      {"TTL_MS", :ttl_ms, {:positive, :ttl_ms}},
+      {"NOW", :now_ms, :non_negative},
+      {"PARTITION", :partition_key, :partition}
+    ],
+    fork_cancel: [
+      {"REASON", :reason, :binary}
     ],
     rewind: [
       {"TO_EVENT", :to_event, :binary},
@@ -730,6 +748,15 @@ defmodule Ferricstore.Commands.NativeAstParser do
   defp make_ast("FLOW.REWIND", :flow_rewind, [id | opts]),
     do: {:flow_rewind, id, parse_flow_options(opts, spec(:rewind))}
 
+  defp make_ast("FLOW.FORK", :flow_fork, [id | opts]),
+    do: {:flow_fork, id, parse_flow_options(opts, spec(:fork))}
+
+  defp make_ast("FLOW.FORK.GET", :flow_fork_get, [group]),
+    do: {:flow_fork_get, group, []}
+
+  defp make_ast("FLOW.FORK.CANCEL", :flow_fork_cancel, [group | opts]),
+    do: {:flow_fork_cancel, group, parse_flow_options(opts, spec(:fork_cancel))}
+
   defp make_ast("FLOW.QUERY", :flow_query, [version, query | params]) do
     case parse_flow_query_params(params) do
       {:ok, parsed_params} -> {:flow_query, version, query, parsed_params}
@@ -1045,9 +1072,33 @@ defmodule Ferricstore.Commands.NativeAstParser do
        when tag in [:flow_policy_set, :flow_policy_get] and is_binary(type),
        do: [type]
 
+  defp flow_ast_keys({:flow_fork, id, opts}) when is_binary(id) and is_list(opts) do
+    case Keyword.get(opts, :group) do
+      group when is_binary(group) and group != "" ->
+        [flow_partition_or_id(opts, id), Ferricstore.Flow.Fork.partition_key(group)]
+
+      _none ->
+        [flow_partition_or_id(opts, id)]
+    end
+  end
+
+  defp flow_ast_keys({tag, group, _opts})
+       when tag in [:flow_fork_get, :flow_fork_cancel] and is_binary(group),
+       do: [Ferricstore.Flow.Fork.partition_key(group)]
+
   defp flow_ast_keys({tag, _selector, opts})
-       when tag in [:flow_claim_due, :flow_reclaim] and is_list(opts),
-       do: flow_partition_query_keys(opts, :claim)
+       when tag in [:flow_claim_due, :flow_reclaim] and is_list(opts) do
+    case Keyword.get(opts, :fork_group) do
+      group when is_binary(group) and group != "" ->
+        flow_partition_query_keys(
+          Keyword.put(opts, :partition_key, Ferricstore.Flow.Fork.partition_key(group)),
+          :claim
+        )
+
+      _live ->
+        flow_partition_query_keys(opts, :claim)
+    end
+  end
 
   defp flow_ast_keys({tag, _selector, opts})
        when tag in [

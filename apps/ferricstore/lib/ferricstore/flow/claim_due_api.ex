@@ -18,6 +18,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     ClaimFilter,
     ClaimScope,
     ClaimWaiters,
+    Fork,
     Internal,
     PayloadReturn,
     StorageScope
@@ -44,7 +45,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     blocking? = Keyword.has_key?(opts, :block_ms)
 
     result =
-      with {:ok, block_ms} <- optional_claim_block_ms(opts) do
+      with {:ok, type, opts} <- Fork.claim_opts(type, opts),
+           {:ok, block_ms} <- optional_claim_block_ms(opts) do
         claim_opts = Keyword.delete(opts, :block_ms)
 
         if blocking? do
@@ -61,10 +63,12 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     started = flow_start_time()
 
     result =
-      opts
-      |> Keyword.put(:state, "running")
-      |> Keyword.put(:reclaim_expired, false)
-      |> then(&result(ctx, type, &1))
+      with {:ok, type, opts} <- Fork.claim_opts(type, opts) do
+        opts
+        |> Keyword.put(:state, "running")
+        |> Keyword.put(:reclaim_expired, false)
+        |> then(&result(ctx, type, &1))
+      end
 
     FlowTelemetry.observe(:reclaim, started, result, %{flow_type: type})
   end
@@ -72,7 +76,9 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   def result(ctx, type, opts), do: result(ctx, type, opts, :allow)
 
   def result(ctx, type, opts, cold_due_mode) do
-    do_result(ctx, type, opts, cold_due_mode, :resolve)
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts) do
+      do_result(ctx, type, opts, cold_due_mode, :resolve)
+    end
   end
 
   @doc false
@@ -83,7 +89,9 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   @doc false
   def result_resolved(ctx, type, opts, expected_metadata, cold_due_mode)
       when is_map(expected_metadata) do
-    do_result(ctx, type, opts, cold_due_mode, {:resolved, expected_metadata})
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts) do
+      do_result(ctx, type, opts, cold_due_mode, {:resolved, expected_metadata})
+    end
   end
 
   defp do_result(ctx, type, opts, cold_due_mode, scope_binding) do
@@ -241,7 +249,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   end
 
   def wait_registration(type, opts) when is_binary(type) and is_list(opts) do
-    with {:ok, keys} <- wait_keys(type, opts),
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts),
+         {:ok, keys} <- wait_keys(type, opts),
          {:ok, limit} <- optional_claim_limit(opts) do
       {:ok, keys, limit}
     end
@@ -252,7 +261,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
           {:ok, [ClaimWaiters.waiter_key()], pos_integer()} | {:error, binary()}
   def wait_registration(ctx, type, opts)
       when is_map(ctx) and is_binary(type) and is_list(opts) do
-    with {:ok, expected_metadata} <- ClaimScope.resolve(ctx),
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts),
+         {:ok, expected_metadata} <- ClaimScope.resolve(ctx),
          {:ok, scoped_wait_opts} <- scoped_wait_opts(opts, expected_metadata) do
       wait_registration(type, scoped_wait_opts)
     end
@@ -261,7 +271,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   def wait_registration(_ctx, _type, _opts), do: {:error, "ERR invalid Flow claim scope"}
 
   def wait_keys(type, opts) when is_binary(type) and is_list(opts) do
-    with {:ok, state} <- optional_claim_states(opts),
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts),
+         {:ok, state} <- optional_claim_states(opts),
          {:ok, priority} <- optional_priority_or_nil(opts),
          {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
          partition_filter = partition_keys || partition_key,
@@ -279,7 +290,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   end
 
   def schedule_next_due(ctx, type, opts) when is_binary(type) and is_list(opts) do
-    with {:ok, state_filter} <- optional_claim_states(opts),
+    with {:ok, type, opts} <- Fork.claim_opts(type, opts),
+         {:ok, state_filter} <- optional_claim_states(opts),
          {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
          {:ok, priority} <- optional_priority_or_nil(opts),
          partition_filter = partition_keys || partition_key,

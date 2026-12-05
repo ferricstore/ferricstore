@@ -429,13 +429,13 @@ defmodule Ferricstore.GitHubActionsGuardTest do
     assert workflow =~ "repository: ferricstore/ferricstore-go\n            ref: v0.11.10"
 
     assert workflow =~
-             "repository: ferricstore/ferricstore-python\n            ref: aa8acf4fee47cd45a0b951a06445e16863af41a2"
+             "repository: ferricstore/ferricstore-python\n            ref: c24d2fa237fb33c7fa293232109131a1efa13a76"
 
     assert workflow =~
-             "repository: ferricstore/ferricstore-typescript\n            ref: 58227514040cc61336935b0451320dbcfbc2d843"
+             "repository: ferricstore/ferricstore-typescript\n            ref: 80c8c86963eaf3f499c14a5e3a49e3fd8d04a0b0"
 
     assert workflow =~
-             "repository: ferricstore/ferricstore-elixir\n            ref: 035604100a812ddb3f38526735ba3da9e81d3a80"
+             "repository: ferricstore/ferricstore-elixir\n            ref: 88cbab3d4482cae1c523ff336f38a755a175fc6a"
 
     assert workflow =~
              "repository: ferricstore/ferricstore-java\n            ref: 75b20cdd3fb0dffdddf372bd659f71e40f8e2f3f"

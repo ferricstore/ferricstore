@@ -110,6 +110,14 @@ defmodule Ferricstore.Flow.MutationAttrs do
 
   defp validate_new_partition_key(_partition_key, _opts, _partition), do: :ok
 
+  # Fork lanes (`Ferricstore.Flow.Fork`) are created only by FLOW.FORK; a fork's
+  # worker may still spawn children into its fork's partition.
+  defp reject_fork_lane(type, _partition_key, opts, :inherited),
+    do: Ferricstore.Flow.Fork.reject_reserved(type, nil, opts)
+
+  defp reject_fork_lane(type, partition_key, opts, _partition),
+    do: Ferricstore.Flow.Fork.reject_reserved(type, partition_key, opts)
+
   def validate_state(_name, state) when is_binary(state) and state != "", do: :ok
   def validate_state(name, _state), do: {:error, "ERR flow #{name} must be a non-empty string"}
 
@@ -185,6 +193,7 @@ defmodule Ferricstore.Flow.MutationAttrs do
          {:ok, priority} <- optional_priority(opts, @default_priority),
          {:ok, partition_key} <- optional_partition_key(opts),
          :ok <- validate_new_partition_key(partition_key, opts, partition),
+         :ok <- reject_fork_lane(type, partition_key, opts, partition),
          {:ok, attributes} <- Attributes.from_opts(opts),
          {:ok, state_meta} <- StateMeta.update_from_opts(opts),
          {:ok, schedule_metadata} <- optional_schedule_metadata(opts, type) do
@@ -282,6 +291,7 @@ defmodule Ferricstore.Flow.MutationAttrs do
          {:ok, priority} <- optional_priority(opts, @default_priority),
          {:ok, partition_key} <- optional_partition_key(opts),
          :ok <- validate_new_partition_key(partition_key, opts, :new_partition),
+         :ok <- reject_fork_lane(type, partition_key, opts, :new_partition),
          {:ok, attributes} <- Attributes.from_opts(opts),
          {:ok, state_meta} <- StateMeta.update_from_opts(opts) do
       partition_key_explicit? = not is_nil(partition_key)

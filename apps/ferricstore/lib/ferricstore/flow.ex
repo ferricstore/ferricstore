@@ -1471,6 +1471,10 @@ defmodule Ferricstore.Flow do
     FlowTelemetry.observe(:rewind, started, result, %{flow_id: id, _count: 1})
   end
 
+  defdelegate fork(ctx, id, opts), to: Ferricstore.Flow.Fork
+  defdelegate fork_get(ctx, group, opts \\ []), to: Ferricstore.Flow.Fork, as: :get
+  defdelegate fork_cancel(ctx, group, opts \\ []), to: Ferricstore.Flow.Fork, as: :cancel
+
   defdelegate list(ctx, type, opts \\ []), to: Ferricstore.Flow.ReadAPI
   defdelegate search(ctx, opts \\ []), to: Ferricstore.Flow.ReadAPI
   defdelegate attributes(ctx, type, opts \\ []), to: Ferricstore.Flow.ReadAPI

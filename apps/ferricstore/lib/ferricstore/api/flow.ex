@@ -773,6 +773,34 @@ defmodule FerricStore.API.Flow do
 
   def flow_rewind(_id, _opts), do: {:error, "ERR flow opts must be a keyword list"}
 
+  @doc """
+  Copies a Flow as it stood at history event `:to_event` into `:count` isolated
+  fork runs of `:group`'s `:arm`, leaving the source untouched.
+
+  Forks have the type `<type>#fork:<group>:<arm>` and live in the partition
+  `__flow_fork__:<group>`, so claims, stats and lists of the source type never
+  see them. Claim them with `flow_claim_due(type, fork_group: group, fork_arm:
+  arm, ...)`. Returns the fork ids, type and partition.
+  """
+  @spec flow_fork(binary(), keyword()) :: {:ok, map()} | {:error, binary()}
+  def flow_fork(id, opts) when is_binary(id) and is_list(opts) do
+    Ferricstore.Flow.fork(default_ctx(), id, opts)
+  end
+
+  def flow_fork(id, _opts) when not is_binary(id),
+    do: {:error, "ERR flow id must be a non-empty string"}
+
+  def flow_fork(_id, _opts), do: {:error, "ERR flow opts must be a keyword list"}
+
+  @doc "Summarizes a fork group's runs by arm: type, counts by state and runs."
+  @spec flow_fork_get(binary(), keyword()) :: {:ok, map()} | {:error, binary()}
+  def flow_fork_get(group, opts \\ []), do: Ferricstore.Flow.fork_get(default_ctx(), group, opts)
+
+  @doc "Cancels a fork group's runs that are not terminal."
+  @spec flow_fork_cancel(binary(), keyword()) :: {:ok, map()} | {:error, binary()}
+  def flow_fork_cancel(group, opts \\ []),
+    do: Ferricstore.Flow.fork_cancel(default_ctx(), group, opts)
+
   @doc "Lists Flow records for `type` from the state index."
   @spec flow_list(binary(), keyword()) :: {:ok, [map()]} | {:error, binary()}
   def flow_list(type, opts \\ [])

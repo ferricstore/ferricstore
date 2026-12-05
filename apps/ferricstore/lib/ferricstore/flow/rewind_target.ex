@@ -36,6 +36,21 @@ defmodule Ferricstore.Flow.RewindTarget do
     end
   end
 
+  @doc """
+  The stored entry of event `event_id` of Flow `id`, read after this node's
+  history projector has written everything it applied. FLOW.FORK reads its
+  target here and carries the fields in ordinary creates, so it needs no level.
+  """
+  @spec read_flushed(FerricStore.Instance.t(), binary(), binary() | nil, binary()) ::
+          {:ok, binary()} | {:error, binary()}
+  def read_flushed(ctx, id, partition_key, event_id) do
+    shard_index = Router.shard_for(ctx, Keys.state_key(id, partition_key))
+
+    with :ok <- flush_history(ctx, shard_index) do
+      read_entry(ctx, id, partition_key, event_id)
+    end
+  end
+
   @doc false
   # The stored entry of event `event_id` in this node's history of Flow `id`.
   @spec read_entry(FerricStore.Instance.t(), binary(), binary() | nil, binary()) ::

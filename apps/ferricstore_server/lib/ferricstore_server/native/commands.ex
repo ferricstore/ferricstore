@@ -189,6 +189,9 @@ defmodule FerricstoreServer.Native.Commands do
   @op_flow_limit_list 0x0256
   @op_flow_budget_commit 0x0257
   @op_flow_budget_release 0x0258
+  @op_flow_fork 0x0259
+  @op_flow_fork_get 0x025A
+  @op_flow_fork_cancel 0x025B
 
   @control_commands %{
     @op_hello => "HELLO",
@@ -332,7 +335,10 @@ defmodule FerricstoreServer.Native.Commands do
     @op_flow_budget_list => "FLOW.BUDGET.LIST",
     @op_flow_limit_list => "FLOW.LIMIT.LIST",
     @op_flow_budget_commit => "FLOW.BUDGET.COMMIT",
-    @op_flow_budget_release => "FLOW.BUDGET.RELEASE"
+    @op_flow_budget_release => "FLOW.BUDGET.RELEASE",
+    @op_flow_fork => "FLOW.FORK",
+    @op_flow_fork_get => "FLOW.FORK.GET",
+    @op_flow_fork_cancel => "FLOW.FORK.CANCEL"
   }
 
   @commands @control_commands
@@ -387,6 +393,7 @@ defmodule FerricstoreServer.Native.Commands do
     "exhausted_to" => :exhausted_to,
     "exhaust_to" => :exhaust_to,
     "expected_generation" => :expected_generation,
+    "expected_version" => :expected_version,
     "expect_state" => :expect_state,
     "failure" => :failure,
     "fire_at_ms" => :fire_at_ms,
@@ -396,6 +403,7 @@ defmodule FerricstoreServer.Native.Commands do
     "from_event" => :from_event,
     "from_ms" => :from_ms,
     "from_version" => :from_version,
+    "group" => :group,
     "group_id" => :group_id,
     "half_open_max_probes" => :half_open_max_probes,
     "half_open_success_threshold" => :half_open_success_threshold,
@@ -421,6 +429,8 @@ defmodule FerricstoreServer.Native.Commands do
     "failure_threshold" => :failure_threshold,
     "failure_rate_pct" => :failure_rate_pct,
     "flow_id" => :flow_id,
+    "fork_arm" => :fork_arm,
+    "fork_group" => :fork_group,
     "governance_limit_scope" => :governance_limit_scope,
     "governance_shard_id" => :governance_shard_id,
     "governance_scope" => :governance_scope,
@@ -451,6 +461,7 @@ defmodule FerricstoreServer.Native.Commands do
     "overlap_retry_ms" => :overlap_retry_ms,
     "operation_digest" => :operation_digest,
     "approver" => :approver,
+    "arm" => :arm,
     "overwrite" => :overwrite,
     "owner_flow_id" => :owner_flow_id,
     "parent_flow_id" => :parent_flow_id,
@@ -1704,6 +1715,15 @@ defmodule FerricstoreServer.Native.Commands do
   defp do_execute(@op_flow_rewind, payload, state),
     do: flow_id_opts_call(payload, state, &FerricStore.Impl.flow_rewind/3)
 
+  defp do_execute(@op_flow_fork, payload, state),
+    do: flow_id_opts_call(payload, state, &FerricStore.Impl.flow_fork/3)
+
+  defp do_execute(@op_flow_fork_get, payload, state),
+    do: flow_group_opts_call(payload, state, &FerricStore.Impl.flow_fork_get/3)
+
+  defp do_execute(@op_flow_fork_cancel, payload, state),
+    do: flow_group_opts_call(payload, state, &FerricStore.Impl.flow_fork_cancel/3)
+
   defp do_execute(@op_flow_governance_ledger, payload, state) do
     with {:ok, id} <- require_binary(payload, "id"),
          {:ok, opts} <- flow_opts(payload, ["id"]) do
@@ -1919,6 +1939,15 @@ defmodule FerricstoreServer.Native.Commands do
     with {:ok, id} <- require_binary(payload, "id"),
          {:ok, opts} <- flow_opts(payload, ["id"]) do
       result_to_reply(fun.(state.instance_ctx, id, opts), state)
+    else
+      {:error, reason} -> {:bad_request, reason, state}
+    end
+  end
+
+  defp flow_group_opts_call(payload, state, fun) do
+    with {:ok, group} <- require_binary(payload, "group"),
+         {:ok, opts} <- flow_opts(payload, ["group"]) do
+      result_to_reply(fun.(state.instance_ctx, group, opts), state)
     else
       {:error, reason} -> {:bad_request, reason, state}
     end
@@ -2771,6 +2800,25 @@ defmodule FerricstoreServer.Native.Commands do
   defp keys(opcode, payload) when opcode in [@op_flow_claim_due, @op_flow_reclaim],
     do: flow_claim_due_acl_keys(payload)
 
+  defp keys(@op_flow_fork, payload) do
+    source = flow_partition_or_fallback(payload, [Map.get(payload, "id")])
+
+    case payload_flow_option(payload, "group") do
+      group when is_binary(group) and group != "" ->
+        source ++ [Ferricstore.Flow.Fork.partition_key(group)]
+
+      _none ->
+        source
+    end
+  end
+
+  defp keys(opcode, payload) when opcode in [@op_flow_fork_get, @op_flow_fork_cancel] do
+    case Map.get(payload, "group") do
+      group when is_binary(group) and group != "" -> [Ferricstore.Flow.Fork.partition_key(group)]
+      _none -> ["*"]
+    end
+  end
+
   defp keys(opcode, payload) when opcode in @flow_partition_wide_opcodes,
     do: flow_partition_or_global(payload)
 
@@ -2870,6 +2918,16 @@ defmodule FerricstoreServer.Native.Commands do
   defp flow_acl_id(_id), do: nil
 
   defp flow_claim_due_acl_keys(payload) do
+    case payload_flow_option(payload, "fork_group") do
+      group when is_binary(group) and group != "" ->
+        [Ferricstore.Flow.Fork.partition_key(group)]
+
+      _live ->
+        flow_live_claim_acl_keys(payload)
+    end
+  end
+
+  defp flow_live_claim_acl_keys(payload) do
     partition_keys =
       case payload_flow_option(payload, "partition_keys") do
         values when is_list(values) -> binary_list(values)
@@ -3511,8 +3569,35 @@ defmodule FerricstoreServer.Native.Commands do
           "reclaim_expired",
           "reclaim_ratio",
           "return",
+          "fork_group",
+          "fork_arm",
           "deadline_ms"
         ]
+      },
+      "FLOW.FORK" => %{
+        "required" => ["id", "to_event", "group", "arm"],
+        "fields" => [
+          "id",
+          "to_event",
+          "group",
+          "arm",
+          "count",
+          "partition_key",
+          "expected_version",
+          "run_at_ms",
+          "ttl_ms",
+          "attributes",
+          "now_ms",
+          "deadline_ms"
+        ]
+      },
+      "FLOW.FORK.GET" => %{
+        "required" => ["group"],
+        "fields" => ["group", "deadline_ms"]
+      },
+      "FLOW.FORK.CANCEL" => %{
+        "required" => ["group"],
+        "fields" => ["group", "reason", "deadline_ms"]
       },
       "FLOW.COMPLETE" => %{
         "required" => ["id", "lease_token", "fencing_token"],

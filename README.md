@@ -301,7 +301,10 @@ them; it never runs earlier code to rebuild them. So:
   values are one `FLOW.GET` away. After fixing a bug, rewind the Flow to an
   earlier history event where it was waiting in a state (`FLOW.REWIND`, or
   Rewind on the dashboard's Flow page). It returns to that event's state and
-  values, and the next claim runs the fixed code from there.
+  values, and the next claim runs the fixed code from there. To try a fix
+  without touching the run, fork it instead (`FLOW.FORK`, see
+  [Flow fork](docs/flow-fork.md)): copies of the run as of that event go to an
+  isolated lane that only workers asking for it claim.
 
 ### What porting costs
 

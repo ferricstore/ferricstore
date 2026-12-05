@@ -465,6 +465,18 @@ defmodule FerricStore.Macro do
         FerricStore.Impl.flow_rewind(__instance__(), id, opts)
       end
 
+      def flow_fork(id, opts) do
+        FerricStore.Impl.flow_fork(__instance__(), id, opts)
+      end
+
+      def flow_fork_get(group, opts \\ []) do
+        FerricStore.Impl.flow_fork_get(__instance__(), group, opts)
+      end
+
+      def flow_fork_cancel(group, opts \\ []) do
+        FerricStore.Impl.flow_fork_cancel(__instance__(), group, opts)
+      end
+
       def flow_list(type, opts \\ []) do
         FerricStore.Impl.flow_list(__instance__(), type, opts)
       end
