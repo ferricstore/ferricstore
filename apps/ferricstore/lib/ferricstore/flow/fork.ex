@@ -120,7 +120,8 @@ defmodule Ferricstore.Flow.Fork do
            |> put_present(:run_at_ms, run_at_ms)
            |> put_present(:now_ms, now_ms)
            |> Internal.put(),
-         {:ok, _created} <- create(ctx, partition, ids, create_opts) do
+         {:ok, missing} <- missing_forks(ctx, partition, ids, fork_type, id, event_id),
+         {:ok, _created} <- create(ctx, partition, missing, create_opts) do
       {:ok,
        %{
          group: group,
@@ -483,6 +484,56 @@ defmodule Ferricstore.Flow.Fork do
       end
     end
   end
+
+  # Fork ids already created by an earlier call are left alone: a retry creates
+  # nothing and a larger count adds the missing indexes. An existing id must be
+  # a fork of the same source event; its values are not compared, since the
+  # history projector may already have moved them off the keydir.
+  defp missing_forks(ctx, partition, ids, fork_type, source_id, event_id) do
+    Enum.reduce_while(ids, {:ok, []}, fn fork_id, {:ok, missing} ->
+      case read_fork(ctx, fork_id, partition) do
+        {:ok, nil} ->
+          {:cont, {:ok, [fork_id | missing]}}
+
+        {:ok, existing} ->
+          attributes = Ferricstore.Flow.Attributes.record(existing)
+
+          if Map.get(existing, :type) == fork_type and
+               Map.get(attributes, "fork.source") == source_id and
+               Map.get(attributes, "fork.event") == event_id,
+             do: {:cont, {:ok, missing}},
+             else: {:halt, {:error, fork_create_error("exists")}}
+
+        {:error, _reason} = error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, missing} -> {:ok, Enum.reverse(missing)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp read_fork(ctx, fork_id, partition) do
+    with {:ok, physical, expected_metadata} <-
+           ScopeBinding.bind_read_partition(ctx, :runs, fork_id, partition) do
+      case Router.flow_get_with_status(ctx, fork_id, physical) do
+        nil ->
+          {:ok, nil}
+
+        value when is_binary(value) ->
+          value |> decode_record() |> ScopeBinding.verify_read_result(expected_metadata)
+
+        {:error, _reason} = error ->
+          error
+
+        :unavailable ->
+          {:error, "ERR storage read failed"}
+      end
+    end
+  end
+
+  defp create(_ctx, _partition, [], _opts), do: {:ok, []}
 
   defp create(ctx, partition, ids, opts) do
     case Flow.create_many(ctx, partition, ids, opts) do
