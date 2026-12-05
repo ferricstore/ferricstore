@@ -22,7 +22,7 @@ Only add `ferricstore` -- you do not need `ferricstore_server`:
 # mix.exs
 def deps do
   [
-    {:ferricstore, "~> 0.12.23"}
+    {:ferricstore, "~> 0.12.24"}
   ]
 end
 ```

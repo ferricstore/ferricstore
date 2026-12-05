@@ -4,7 +4,7 @@ defmodule Ferricstore.Umbrella.MixProject do
   def project do
     [
       apps_path: "apps",
-      version: "0.12.23",
+      version: "0.12.24",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       aliases: aliases(),
