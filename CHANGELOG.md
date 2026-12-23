@@ -4,6 +4,8 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+## 0.12.26 - 2026-12-23
+
 - Over HTTP in MessagePack, a batch command that refuses one of its items, such
   as an independent `FLOW.CREATE_MANY` with a duplicate or a `FLOW.COMPLETE_MANY`
   with a stale lease, no longer answers HTTP 500 with an empty body although the
