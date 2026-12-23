@@ -10,6 +10,10 @@ All notable changes to FerricStore will be documented here.
   other items were applied. The refused item is `["error", "<message>"]` in its
   position, as it was in binary-safe JSON. Plain JSON answers the same; it
   reported such a result as a `binary_reply` error.
+- Invocation calls to HTTP targets use Mint 1.12.1 and HPAX 1.1.1, with fixes
+  for eight advisories. The most severe, CVE-2026-144982, let a server pass the
+  hostname check with a certificate that the trust store itself holds as an
+  end-entity certificate. Plug, an optional dependency, moves to 1.21.0.
 
 ## 0.12.25 - 2026-12-05
 

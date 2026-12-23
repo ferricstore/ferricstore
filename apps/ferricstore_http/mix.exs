@@ -50,7 +50,7 @@ defmodule FerricstoreHttp.MixProject do
        github: "ninenines/cowlib", ref: "68e6a981aa26ef366099d76e54b028616aa8e6df", override: true},
       {:ranch, "~> 2.2.1", override: true},
       {:jason, "~> 1.4"},
-      {:mint, "~> 1.10.2"},
+      {:mint, "~> 1.12"},
       {:msgpax, "~> 2.4.0"},
       {:arch_test, "~> 0.3.1", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4.7", only: [:dev, :test], runtime: false},
