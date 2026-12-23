@@ -136,6 +136,48 @@ defmodule FerricstoreHttp.HttpProtocolTest do
             }} = Msgpax.unpack(response_body)
   end
 
+  test "answers a batch command with a refused item in every encoding" do
+    HttpHelpers.start_server(backend: ControlledTestBackend)
+
+    refused = {:error, "ERR flow already exists"}
+    results = [%{status: :ok, value: [:ok, refused, {:ok, %{"id" => <<255>>}}]}]
+    ControlledTestBackend.put(:execute_result, {:ok, results})
+
+    assert {200, _headers, body} =
+             request_msgpack(
+               Msgpax.pack!(%{"encoding" => "ferricstore-msgpack-v1", "commands" => [["MANY"]]})
+             )
+
+    assert {:ok, %{"results" => [%{"status" => "ok", "value" => value}]}} = Msgpax.unpack(body)
+    assert value == ["ok", ["error", "ERR flow already exists"], ["ok", %{"id" => <<255>>}]]
+
+    assert {200, _headers, body} =
+             request_json(
+               Jason.encode!(%{
+                 "encoding" => BinaryEnvelope.encoding(),
+                 "commands" => BinaryEnvelope.encode([["MANY"]])
+               })
+             )
+
+    assert %{"results" => [%{"status" => "ok", "value" => encoded}]} = Jason.decode!(body)
+    assert {:ok, ^value} = BinaryEnvelope.decode(encoded)
+
+    ControlledTestBackend.put(
+      :execute_result,
+      {:ok, [%{status: :ok, value: [:ok, refused]}] ++ results}
+    )
+
+    assert {200, _headers, body} =
+             request_json(Jason.encode!(%{"commands" => [["MANY"], ["MANY"]]}))
+
+    assert %{
+             "results" => [
+               %{"status" => "ok", "value" => ["ok", ["error", "ERR flow already exists"]]},
+               %{"status" => "error", "error" => %{"code" => "binary_reply"}}
+             ]
+           } = Jason.decode!(body)
+  end
+
   test "returns format-matched stable errors for malformed payloads" do
     HttpHelpers.start_server(backend: ControlledTestBackend)
 

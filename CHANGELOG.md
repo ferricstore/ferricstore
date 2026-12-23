@@ -4,6 +4,13 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- Over HTTP in MessagePack, a batch command that refuses one of its items, such
+  as an independent `FLOW.CREATE_MANY` with a duplicate or a `FLOW.COMPLETE_MANY`
+  with a stale lease, no longer answers HTTP 500 with an empty body although the
+  other items were applied. The refused item is `["error", "<message>"]` in its
+  position, as it was in binary-safe JSON. Plain JSON answers the same; it
+  reported such a result as a `binary_reply` error.
+
 ## 0.12.25 - 2026-12-05
 
 - `FLOW.FORK` copies a Flow as it stood at one of its history events into up to
