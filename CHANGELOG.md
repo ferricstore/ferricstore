@@ -4,6 +4,12 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- The Hex package holds its Erlang sources. Without them, embedded FerricStore
+  from Hex did not start (`:log_module module is not loaded:
+  :ferricstore_waraft_spike_segment_log`); every package since 0.4.0 lacks
+  them. The container image was not affected. The package also compiles its
+  native code from source again, for platforms without a prebuilt binary.
+
 ## 0.12.26 - 2026-12-23
 
 - Over HTTP in MessagePack, a batch command that refuses one of its items, such

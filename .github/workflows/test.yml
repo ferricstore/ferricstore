@@ -233,10 +233,11 @@ jobs:
           cp apps/ferricstore_server/native/native_protocol_nif/target/release/libnative_protocol_nif.so apps/ferricstore_server/priv/native/libnative_protocol_nif.so
           cp apps/ferricstore_server/native/native_protocol_nif/target/release/libnative_protocol_nif.so apps/ferricstore_server/priv/native/native_protocol_nif.so
 
-      - name: Build publishable Hex package
+      - name: Build publishable Hex package and start it
         run: |
           package_dir="$(mktemp -d)"
           (cd apps/ferricstore && mix hex.build --unpack --output "$package_dir/ferricstore")
+          MIX_INSTALL_DIR="$package_dir/install" elixir .github/scripts/hex_package_smoke.exs "$package_dir/ferricstore"
 
       - name: Validate native query benchmark contracts
         run: |

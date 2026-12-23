@@ -74,8 +74,10 @@ defmodule Ferricstore.MixProject do
         "FerricFlow durable workflows and queues with native-protocol storage, Raft durability, and Bitcask persistence.",
       files: [
         "lib",
+        "src",
         "priv/flow_query/index-catalog.json",
         "native/ferricstore_bitcask/.cargo",
+        "native/ferricstore_bitcask/benches",
         "native/ferricstore_bitcask/src",
         "native/ferricstore_bitcask/Cargo*",
         "native/ferricstore_wal_nif/.cargo",
