@@ -169,5 +169,9 @@ defmodule FerricstoreHttp.HTTP do
     Map.new(map, fn {key, value} -> {messagepack_safe(key), messagepack_safe(value)} end)
   end
 
+  # A batch command answers each item with a tuple, such as {:error, message}.
+  defp messagepack_safe(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> messagepack_safe()
+
   defp messagepack_safe(value), do: value
 end

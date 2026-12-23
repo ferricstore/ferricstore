@@ -606,6 +606,98 @@ defmodule FerricstoreHttp.OssIntegrationTest do
            } = Jason.decode!(body)
   end
 
+  test "a batch create with a duplicate names the refused item in every encoding" do
+    :ok = CatalogProjector.mark_ready()
+    unique = System.unique_integer([:positive, :monotonic])
+    username = "http-item-errors-#{unique}"
+    password = "integration-secret"
+    :ok = configure_all_command_user(username, password, "~*")
+    HttpHelpers.start_server(backend: FerricstoreHttp.Backends.Ferricstore)
+
+    for {encoding, content_type} <- [
+          {"ferricstore-msgpack-v1", "application/vnd.ferricstore.commands+msgpack"},
+          {BinaryEnvelope.encoding(), "application/json"},
+          {nil, "application/json"}
+        ] do
+      id = "http-item-errors:#{unique}:#{encoding}"
+
+      create = fn suffixes ->
+        [
+          %{
+            "command" => "FLOW.CREATE_MANY",
+            "opcode" => 0x020F,
+            "payload" => %{
+              "items" => Enum.map(suffixes, &%{"id" => id <> &1}),
+              "type" => "http-item-errors",
+              "state" => "queued",
+              "now_ms" => 1_000,
+              "run_at_ms" => 1_000,
+              "independent" => true,
+              "return" => "ok_on_success"
+            }
+          }
+        ]
+      end
+
+      request = fn commands ->
+        body =
+          case encoding do
+            "ferricstore-msgpack-v1" ->
+              Msgpax.pack!(%{"encoding" => encoding, "commands" => commands})
+
+            nil ->
+              Jason.encode!(%{"commands" => commands})
+
+            _binary_json ->
+              Jason.encode!(%{
+                "encoding" => encoding,
+                "commands" => Enum.map(commands, &encode_payload/1)
+              })
+          end
+
+        assert {200, _headers, body} =
+                 HttpHelpers.request(
+                   :post,
+                   "/v1/commands",
+                   content_type,
+                   [HttpHelpers.basic(username, password)],
+                   body
+                 )
+
+        response =
+          if content_type == "application/json",
+            do: Jason.decode!(body),
+            else: Msgpax.unpack!(body)
+
+        assert %{"results" => [%{"status" => "ok", "value" => value}]} = response
+        {:ok, value} = BinaryEnvelope.decode(value)
+        value
+      end
+
+      assert request.(create.([":a"])) == "OK"
+
+      assert [["error", "ERR flow already exists" <> _], created] =
+               request.(create.([":a", ":b"]))
+
+      assert created == "ok" or match?(["ok" | _], created)
+
+      complete = %{
+        "command" => "FLOW.COMPLETE_MANY",
+        "opcode" => 0x0210,
+        "payload" => %{
+          "items" => [%{"id" => id <> ":a", "lease_token" => "stale", "fencing_token" => 1}],
+          "now_ms" => 1_000,
+          "independent" => true
+        }
+      }
+
+      assert [["error", "ERR stale flow lease" <> _]] = request.([complete])
+    end
+  end
+
+  defp encode_payload(command),
+    do: Map.update!(command, "payload", &BinaryEnvelope.encode/1)
+
   defp restore_env(key, nil), do: Application.delete_env(:ferricstore, key)
   defp restore_env(key, value), do: Application.put_env(:ferricstore, key, value)
 end

@@ -55,6 +55,12 @@ A JSON response cannot carry bytes that are not UTF-8, so a command whose reply 
 returns a `binary_reply` command error in its position; the rest of the batch is unaffected. Use
 the binary-safe JSON or MessagePack encoding to read binary values.
 
+### Batch items
+
+A batch command, such as `FLOW.CREATE_MANY` with `independent`, can refuse some of its items and
+apply the rest. Its result is then `ok` with a list that has one entry per item, in order: a refused
+item is `["error", "<message>"]`. This is the same in all three encodings.
+
 ## Success response
 
 HTTP `200` means the batch was accepted and executed in order. Individual command failures remain

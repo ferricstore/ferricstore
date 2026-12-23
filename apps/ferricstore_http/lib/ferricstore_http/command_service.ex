@@ -35,6 +35,9 @@ defmodule FerricstoreHttp.CommandService do
   @doc """
   Makes a command response encodable as JSON.
 
+  A batch command answers each item with a tuple, such as `{:error,
+  message}`, which becomes a list as in the other encodings.
+
   Only the binary-safe JSON encoding wraps values, so a plain JSON reply
   can hold bytes that are not UTF-8. Each such result becomes that
   command's error; the batch has already run, so a failed response would
@@ -230,8 +233,10 @@ defmodule FerricstoreHttp.CommandService do
   end
 
   defp json_result(%{"status" => "ok", "value" => value} = result) do
+    value = tuples_to_lists(value)
+
     if json_value?(value) do
-      result
+      %{result | "value" => value}
     else
       %{
         "status" => "error",
@@ -253,6 +258,15 @@ defmodule FerricstoreHttp.CommandService do
   defp json_value?(value) when is_map(value),
     do: Enum.all?(value, fn {key, item} -> json_value?(key) and json_value?(item) end)
 
-  defp json_value?(value) when is_tuple(value), do: false
   defp json_value?(_value), do: true
+
+  defp tuples_to_lists(value) when is_tuple(value),
+    do: value |> Tuple.to_list() |> tuples_to_lists()
+
+  defp tuples_to_lists(value) when is_list(value), do: Enum.map(value, &tuples_to_lists/1)
+
+  defp tuples_to_lists(value) when is_map(value),
+    do: Map.new(value, fn {key, item} -> {key, tuples_to_lists(item)} end)
+
+  defp tuples_to_lists(value), do: value
 end
