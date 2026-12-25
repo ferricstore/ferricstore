@@ -8,6 +8,7 @@ defmodule Ferricstore.Store.Router.Part07 do
       alias Ferricstore.ErrorReasons
       alias Ferricstore.HLC
       alias Ferricstore.HyperLogLog, as: HLL
+      alias Ferricstore.Flow.Governance.ClaimReservations
       alias Ferricstore.Flow.Locator
       alias Ferricstore.Flow.NativeOrderedIndex, as: NativeFlowIndex
       alias Ferricstore.Raft.ReplyAwaiter
@@ -32,6 +33,22 @@ defmodule Ferricstore.Store.Router.Part07 do
           {:flow_limit_reply, reply} -> reply
           other -> other
         end
+      end
+
+      @doc false
+      # Runs mutations of one owner in order; one replicated entry on the
+      # default instance.
+      def flow_governance_limit_mutate_many(ctx, key, mutations)
+          when is_binary(key) and is_list(mutations) do
+        commands =
+          Enum.map(mutations, fn attrs -> {key, {:flow_governance_limit_mutate, key, attrs}} end)
+
+        ctx
+        |> pipeline_write_batch(commands)
+        |> Enum.map(fn
+          {:flow_limit_reply, reply} -> reply
+          other -> other
+        end)
       end
 
       @doc false
@@ -283,12 +300,15 @@ defmodule Ferricstore.Store.Router.Part07 do
           {:ok, records} when is_list(records) ->
             flow_claim_due_auto_partition(
               ctx,
-              attrs,
+              ClaimReservations.drop_used(attrs, records),
               start_idx,
               remaining - length(records),
               offset + 1,
               Enum.reverse(records, acc)
             )
+
+          {:error, reason} when acc != [] and reason != {:timeout, :unknown_outcome} ->
+            {:ok, Enum.reverse(acc)}
 
           {:error, _reason} = error ->
             error
@@ -409,24 +429,27 @@ defmodule Ferricstore.Store.Router.Part07 do
 
           groups
           |> Enum.with_index()
-          |> Enum.flat_map(fn {{_idx, partition_keys, cold_due_mode}, group_idx} ->
+          |> Enum.flat_map_reduce(attrs, fn {{_idx, partition_keys, cold_due_mode}, group_idx},
+                                            attrs ->
             quota = base + if(group_idx < extra, do: 1, else: 0)
 
             if quota <= 0 do
-              []
+              {[], attrs}
             else
               key = Ferricstore.Flow.Keys.due_key(type, state, route_priority, hd(partition_keys))
+              {shard_attrs, attrs} = ClaimReservations.take(attrs, quota)
 
               shard_attrs =
-                attrs
+                shard_attrs
                 |> Map.put(:limit, quota)
                 |> Map.put(:partition_key, hd(partition_keys))
                 |> Map.put(:partition_keys, partition_keys)
                 |> Map.put(:cold_due_mode, cold_due_mode)
 
-              [{key, {:flow_claim_due, key, shard_attrs}}]
+              {[{key, {:flow_claim_due, key, shard_attrs}}], attrs}
             end
           end)
+          |> elem(0)
         end
       end
 
@@ -903,21 +926,25 @@ defmodule Ferricstore.Store.Router.Part07 do
 
       defp flow_auto_partition_tags_for_shard(_ctx, _idx), do: []
 
+      # Flows some shards gave are claimed, so another shard's error must not
+      # hide them; an unknown outcome is reported, as its shard may have claimed.
       defp flow_claim_due_partition_key_results(results, limit) do
-        results
-        |> Enum.reduce_while({:ok, []}, fn
-          {:ok, records}, {:ok, acc} when is_list(records) ->
-            {:cont, {:ok, Enum.reverse(records, acc)}}
+        {records, failed} =
+          Enum.reduce(results, {[], nil}, fn
+            {:ok, records}, {acc, failed} when is_list(records) ->
+              {Enum.reverse(records, acc), failed}
 
-          {:error, _reason} = error, {:ok, _acc} ->
-            {:halt, error}
+            {:error, {:timeout, :unknown_outcome}} = unknown, {acc, _failed} ->
+              {acc, unknown}
 
-          other, {:ok, _acc} ->
-            {:halt, other}
-        end)
-        |> case do
-          {:ok, records} -> {:ok, records |> Enum.reverse() |> Enum.take(limit)}
-          other -> other
+            other, {acc, failed} ->
+              {acc, failed || other}
+          end)
+
+        case failed do
+          {:error, {:timeout, :unknown_outcome}} -> failed
+          failed when not is_nil(failed) and records == [] -> failed
+          _none -> {:ok, records |> Enum.reverse() |> Enum.take(limit)}
         end
       end
 
@@ -958,7 +985,7 @@ defmodule Ferricstore.Store.Router.Part07 do
 
             flow_claim_due_auto_priorities(
               ctx,
-              attrs,
+              ClaimReservations.drop_used(attrs, records),
               start_idx,
               rest,
               limit,
@@ -1014,7 +1041,7 @@ defmodule Ferricstore.Store.Router.Part07 do
           {:ok, records, record_count, true} ->
             flow_claim_due_any_partition_rounds(
               ctx,
-              attrs,
+              ClaimReservations.drop_used(attrs, records),
               start_idx,
               limit,
               Enum.reduce(records, acc, fn record, next -> [record | next] end),
@@ -1091,7 +1118,7 @@ defmodule Ferricstore.Store.Router.Part07 do
 
             flow_claim_due_any_partition_round(
               ctx,
-              attrs,
+              ClaimReservations.drop_used(attrs, records),
               start_idx,
               offset + 1,
               remaining,
@@ -1141,7 +1168,7 @@ defmodule Ferricstore.Store.Router.Part07 do
 
             flow_claim_due_any_priorities(
               ctx,
-              attrs,
+              ClaimReservations.drop_used(attrs, records),
               start_idx,
               rest,
               limit,

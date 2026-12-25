@@ -94,6 +94,82 @@ defmodule Ferricstore.Flow.Governance.LimitStore do
   def spend(_ctx, scope, _opts), do: Args.error("limit", [{:scope, scope, :non_empty_string}])
 
   @doc false
+  # Leases `lease_amount` credits and spends `amount` of them in one replicated
+  # entry, so no other shard's request comes between the two.
+  def lease_and_spend(ctx, scope, opts)
+      when is_binary(scope) and scope != "" and is_list(opts) do
+    result =
+      with {:ok, key} <- limit_key(scope),
+           {:ok, shard_id} <- required_shard_id(ctx, opts),
+           {:ok, lease_amount} <- required_mutation_amount(opts, :lease_amount),
+           {:ok, amount} <- required_mutation_amount(opts, :amount),
+           {:ok, ttl_ms} <- required_positive_integer(opts, :ttl_ms),
+           {:ok, now_ms} <- optional_now_ms(opts),
+           :ok <- validate_deadline(now_ms, ttl_ms),
+           {:ok, configuration} <- limit_configuration(opts),
+           {:ok, owner} <- stored_owner(ctx, key),
+           :ok <- require_limit_for_new_owner(not is_nil(owner), configuration),
+           :ok <- register_existing_limit(ctx, key, not is_nil(owner)) do
+        lease_epoch = granted_lease_epoch(owner, shard_id, now_ms)
+        reservation_ids = new_reservation_ids(amount, lease_epoch)
+
+        common = %{
+          scope: scope,
+          shard_id: shard_id,
+          shard_count: ctx.shard_count,
+          ttl_ms: ttl_ms,
+          now_ms: now_ms,
+          configuration: configuration
+        }
+
+        lease = Map.merge(common, %{op: :lease, amount: lease_amount})
+
+        spend =
+          Map.merge(common, %{
+            op: :spend,
+            amount: amount,
+            lease_epoch: lease_epoch,
+            reservation_ids: reservation_ids
+          })
+
+        [leased, spent] = Router.flow_governance_limit_mutate_many(ctx, key, [lease, spend])
+
+        with {:ok, _lease} <- register_committed_limit(ctx, key, leased, opts) do
+          normalize_spend_result(spent, scope, shard_id, reservation_ids)
+        end
+      end
+
+    Telemetry.emit(:limit_spend, result, limit_metadata(scope, opts))
+  end
+
+  @doc false
+  # This node's copy of the owner, with expired leases taken back; nil when the
+  # scope has none.
+  def local_owner(ctx, scope, now_ms) do
+    with {:ok, key} <- limit_key(scope),
+         {:ok, %CreditLease.Owner{} = owner} <- stored_owner(ctx, key) do
+      {:ok, CreditLease.reclaim_expired(owner, now_ms)}
+    end
+  end
+
+  # The epoch a lease of `shard_id` has once it is granted.
+  defp granted_lease_epoch(nil, _shard_id, _now_ms), do: 1
+
+  defp granted_lease_epoch(owner, shard_id, now_ms) do
+    case CreditLease.reclaim_expired(owner, now_ms).leases do
+      %{^shard_id => lease} -> lease.epoch
+      _no_lease -> owner.epoch + 1
+    end
+  end
+
+  defp stored_owner(ctx, key) do
+    case Router.get(ctx, key) do
+      nil -> {:ok, nil}
+      value -> LimitRecord.decode_owner(value)
+    end
+  end
+
+  @doc false
   def spend_reserved(ctx, scope, opts, reservation_ids)
       when is_binary(scope) and scope != "" and is_list(opts) and is_list(reservation_ids) do
     result =

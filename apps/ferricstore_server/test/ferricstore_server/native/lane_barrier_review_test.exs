@@ -167,6 +167,36 @@ defmodule FerricstoreServer.Native.LaneBarrierReviewTest do
     assert Enum.any?(frames, &match?({:event, "AUTH_INVALIDATED"}, &1)), inspect(frames)
   end
 
+  test "a command that changes the rights of its own session is answered before the close" do
+    socket = connect()
+
+    # Lane 1 has an actor, so the change reaches the connection while the
+    # command still runs.
+    send_frames(socket, [command(1, 45, "PING", [])])
+    assert response(socket) == {1, 45, 0}
+    send_frames(socket, [command(1, 46, "ACL", ["SETUSER", "default", "on"])])
+
+    assert receive_until_closed(socket) == [{1, 46}]
+  end
+
+  test "a change of rights does not wait for a command that keeps running", %{keys: [list | _]} do
+    existing = connection_pids()
+    socket = connect()
+    connection_pid = wait_for_new_connection(existing)
+
+    send_frames(socket, [
+      command(1, 47, "DEBUG", ["SLEEP", "3"]),
+      command(2, 48, "BLPOP", [list, "0"])
+    ])
+
+    Process.sleep(100)
+
+    started = System.monotonic_time(:millisecond)
+    send(connection_pid, {:acl_invalidate, :all, 1})
+    receive_until_closed(socket)
+    assert System.monotonic_time(:millisecond) - started < 1_000
+  end
+
   test "a blocking command behind a busy lane does not stall another lane", %{
     keys: [list, key, _]
   } do

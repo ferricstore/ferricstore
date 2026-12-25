@@ -40,10 +40,17 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowGovernanceLimit do
         flow_limit_reclaim_expired(state, owner, Map.get(attrs, :now_ms, 0))
       end
 
+      # Older releases leave the idle credits of other shards where they are.
+      defp flow_limit_gather?(state) do
+        do_get(state, Ferricstore.Cluster.FeatureLevel.key(13)) ==
+          Ferricstore.Cluster.FeatureLevel.marker()
+      end
+
       defp flow_limit_dispatch(state, key, owner, %{op: :lease} = attrs) do
         case CreditLease.grant(owner, attrs.shard_id, attrs.amount,
                now_ms: attrs.now_ms,
-               ttl_ms: attrs.ttl_ms
+               ttl_ms: attrs.ttl_ms,
+               gather?: flow_limit_gather?(state)
              ) do
           {:ok, owner, lease} ->
             flow_limit_write_owner(
@@ -84,7 +91,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowGovernanceLimit do
             case CreditLease.spend(owner, attrs.shard_id, attrs.amount,
                    now_ms: attrs.now_ms,
                    ttl_ms: attrs.ttl_ms,
-                   reservation_ids: attrs.reservation_ids
+                   reservation_ids: attrs.reservation_ids,
+                   gather?: flow_limit_gather?(state)
                  ) do
               {:error, reason, owner} ->
                 flow_limit_write_owner(state, key, owner, {:error, reason})
@@ -186,7 +194,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowGovernanceLimit do
             case CreditLease.spend(owner, attrs.shard_id, attrs.amount,
                    now_ms: attrs.now_ms,
                    ttl_ms: attrs.ttl_ms,
-                   reservation_ids: attrs.reservation_ids
+                   reservation_ids: attrs.reservation_ids,
+                   gather?: flow_limit_gather?(state)
                  ) do
               {:ok, owner, _lease} ->
                 with {:ok, owner} <-

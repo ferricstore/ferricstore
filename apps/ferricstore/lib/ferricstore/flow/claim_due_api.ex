@@ -24,6 +24,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     StorageScope
   }
 
+  alias Ferricstore.Flow.Governance.ClaimCredit
+  alias Ferricstore.Flow.Governance.ClaimReservations
   alias Ferricstore.Flow.Telemetry, as: FlowTelemetry
   alias Ferricstore.Store.Router
 
@@ -492,12 +494,18 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
 
     with {:ok, reclaimed_first} <-
            router_maybe(ctx, %{attrs | state: "running", limit: initial_reclaim_limit}),
+         attrs = ClaimReservations.drop_used(attrs, reclaimed_first),
          remaining_after_reclaim = limit - length(reclaimed_first),
          {:ok, normal} <-
-           router_maybe(ctx, normal_attrs(attrs, normal_state, remaining_after_reclaim)),
+           ctx
+           |> router_maybe(normal_attrs(attrs, normal_state, remaining_after_reclaim))
+           |> keep_claimed(reclaimed_first),
+         attrs = ClaimReservations.drop_used(attrs, normal),
          remaining_after_normal = limit - length(reclaimed_first) - length(normal),
          {:ok, reclaimed_more} <-
-           router_maybe(ctx, %{attrs | state: "running", limit: remaining_after_normal}) do
+           ctx
+           |> router_maybe(%{attrs | state: "running", limit: remaining_after_normal})
+           |> keep_claimed(reclaimed_first ++ normal) do
       {:ok, reclaimed_first ++ normal ++ reclaimed_more}
     end
   end
@@ -505,6 +513,12 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   defp router_result(ctx, attrs, _reclaim_expired?, _ratio) do
     Router.flow_claim_due(ctx, attrs)
   end
+
+  # An error after a first pass claimed Flows must not hide them, unless its
+  # own outcome is unknown.
+  defp keep_claimed({:error, {:timeout, :unknown_outcome}} = unknown, _claimed), do: unknown
+  defp keep_claimed({:error, _reason}, [_ | _]), do: {:ok, []}
+  defp keep_claimed(result, _claimed), do: result
 
   defp router_result_with_governance_limit(ctx, attrs, reclaim_expired?, reclaim_ratio, nil) do
     router_result(ctx, attrs, reclaim_expired?, reclaim_ratio)
@@ -518,9 +532,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
          %{now_ms: now_ms} = governance_limit
        ) do
     case spend_governance_limit(ctx, governance_limit) do
-      {:ok, spent} ->
-        governance_limit = put_spent_reservation_ids(governance_limit, spent)
-
+      {:ok, governance_limit} ->
         governed_attrs =
           attrs
           |> Map.put(:now_ms, now_ms)
@@ -547,21 +559,10 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     end
   end
 
+  defp spend_governance_limit(ctx, %{auto_lease?: true} = governance_limit),
+    do: ClaimCredit.take(ctx, governance_limit)
+
   defp spend_governance_limit(ctx, governance_limit) do
-    case do_spend_governance_limit(ctx, governance_limit) do
-      {:error, _reason} when governance_limit.auto_lease? ->
-        with {:ok, _lease} <- lease_governance_limit(ctx, governance_limit) do
-          do_spend_governance_limit(ctx, governance_limit)
-        end
-
-      result ->
-        result
-    end
-  end
-
-  defp do_spend_governance_limit(ctx, governance_limit) do
-    backend = governance_limit_backend(governance_limit.enforcement)
-
     opts = [
       shard_id: governance_limit.shard_id,
       amount: governance_limit.amount,
@@ -569,24 +570,14 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
       ttl_ms: governance_limit.ttl_ms
     ]
 
-    backend.spend(
-      ctx,
-      governance_limit.scope,
-      maybe_put_limit_configuration(opts, governance_limit)
-    )
-  end
-
-  defp lease_governance_limit(ctx, governance_limit) do
-    opts = [
-      shard_id: governance_limit.shard_id,
-      amount: max(governance_limit.amount, governance_limit.lease_size),
-      limit: governance_limit.limit,
-      ttl_ms: governance_limit.ttl_ms,
-      now_ms: governance_limit.now_ms
-    ]
-
-    opts = maybe_put_limit_configuration(opts, governance_limit)
-    Ferricstore.Flow.Governance.LimitStore.lease(ctx, governance_limit.scope, opts)
+    with {:ok, spent} <-
+           governance_limit_backend(governance_limit.enforcement).spend(
+             ctx,
+             governance_limit.scope,
+             opts
+           ) do
+      {:ok, put_spent_reservation_ids(governance_limit, spent)}
+    end
   end
 
   defp governance_limit_backend(:strict_global),
@@ -818,11 +809,15 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   defp optional_governance_limit(ctx, type, state, worker, opts, limit, lease_ms, now_ms) do
     scope = Keyword.get(opts, :governance_limit_scope)
     shard_id = Keyword.get(opts, :governance_shard_id)
+    server_clock? = is_nil(now_ms)
     now_ms = now_ms || Ferricstore.CommandTime.now_ms()
 
     cond do
       is_nil(scope) and is_nil(shard_id) ->
-        policy_governance_limit(ctx, type, state, worker, limit, lease_ms, now_ms)
+        with {:ok, %{} = governance_limit} <-
+               policy_governance_limit(ctx, type, state, worker, limit, lease_ms, now_ms) do
+          {:ok, Map.put(governance_limit, :server_clock?, server_clock?)}
+        end
 
       is_binary(scope) and scope != "" and is_integer(shard_id) and shard_id >= 0 and
           shard_id < ctx.shard_count ->
@@ -934,33 +929,6 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
        do: version
 
   defp policy_config_version(_generation, _policy), do: nil
-
-  defp maybe_put_limit_configuration(opts, governance_limit) do
-    opts =
-      case Map.get(governance_limit, :config_version) do
-        version when is_integer(version) and version >= 0 ->
-          opts
-          |> Keyword.put(:limit, governance_limit.limit)
-          |> Keyword.put(:config_version, version)
-
-        _missing ->
-          opts
-      end
-
-    case {Keyword.has_key?(opts, :limit), Map.get(governance_limit, :policy_version)} do
-      {false, _version} ->
-        opts
-
-      {true, version} when is_integer(version) and version >= 0 ->
-        Keyword.put(opts, :policy_version, version)
-
-      {true, version} when is_binary(version) and version != "" ->
-        Keyword.put(opts, :policy_version, version)
-
-      {_has_limit, _missing} ->
-        opts
-    end
-  end
 
   defp optional_non_neg_integer(opts, key, default) do
     case Keyword.fetch(opts, key) do
