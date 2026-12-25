@@ -689,7 +689,7 @@ Cursor-based iteration over hash fields with optional pattern matching.
 |---|---|
 | **Protocol command** | `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]` |
 | **Return** | `[next_cursor, [field, value, ...]]`, or `[next_cursor, [field, ...]]` with NOVALUES |
-| **Status** | Cursor is an integer offset into the scanned field list. Default COUNT is 10. |
+| **Status** | The cursor is an opaque text: start with `0`, pass each reply's cursor back as it is, and stop at `0`. Default COUNT is 10. |
 
 ### Hash Field TTL
 
@@ -897,7 +897,7 @@ Cursor-based iteration with optional MATCH and COUNT.
 | | |
 |---|---|
 | **Protocol command** | `SSCAN key cursor [MATCH pattern] [COUNT count]` |
-| **Status** | Cursor is offset-based. Default COUNT is 10. |
+| **Status** | The cursor is an opaque text, as for `HSCAN`. Default COUNT is 10. |
 
 ---
 
@@ -999,7 +999,7 @@ Pop the lowest/highest scored members.
 | Command | Status |
 |---------|-------------|
 | `ZRANDMEMBER key [count [WITHSCORES]]` | Supported. Negative count allows duplicates. |
-| `ZSCAN key cursor [MATCH pattern] [COUNT count]` | Offset-based cursor |
+| `ZSCAN key cursor [MATCH pattern] [COUNT count]` | Supported. The cursor is an opaque text, as for `HSCAN`. Default COUNT is 10. |
 | `ZCARD key` | Supported |
 | `ZREM key member [member ...]` | Supported |
 
