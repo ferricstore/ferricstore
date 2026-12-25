@@ -79,13 +79,49 @@ defmodule Ferricstore.Flow.ClaimWaitWakeTest do
   end
 
   test "the last child of a parent, however it ends" do
-    for ending <- [:complete, :fail, :cancel, :complete_many, :fail_many, :cancel_many, :pipeline] do
+    for ending <- [
+          :complete,
+          :fail,
+          :cancel,
+          :complete_many,
+          :complete_many_items,
+          :fail_many,
+          :cancel_many,
+          :pipeline
+        ] do
       parent = new_flow()
       child = "c-" <> parent
       assert :ok = spawn_child(parent, child, wait_state: "waiting", on_child_failed: :ignore)
       job = claim(child)
       assert_woken(parent, "all_done", fn -> finish(ending, child, job) end)
     end
+  end
+
+  test "a Flow that is its own parent, or its parent's parent, ends at once" do
+    self = "wake-self-#{System.unique_integer([:positive])}"
+    first = "wake-first-#{System.unique_integer([:positive])}"
+    second = "second-" <> first
+
+    # Someone waits, so that each end looks for whom to wake.
+    waiting =
+      Task.async(fn ->
+        FerricStore.flow_claim_due("type-none", in_partition(worker: "w", block_ms: @block_ms))
+      end)
+
+    Process.sleep(100)
+
+    for {id, parent} <- [{self, self}, {first, second}, {second, first}] do
+      opts = in_partition(type: "type-" <> id, state: "queued", parent_flow_id: parent)
+      assert :ok = FerricStore.flow_create(id, opts)
+    end
+
+    for id <- [self, first, second] do
+      job = claim(id)
+      ending = Task.async(fn -> finish(:complete, id, job) end)
+      assert {:ok, :ok} = Task.yield(ending, 2_000) || Task.shutdown(ending, :brutal_kill)
+    end
+
+    Task.shutdown(waiting, :brutal_kill)
   end
 
   test "work held back in line is asked for now and then, not without a pause" do
@@ -120,6 +156,92 @@ defmodule Ferricstore.Flow.ClaimWaitWakeTest do
     assert System.monotonic_time(:millisecond) - started < @prompt_ms
   end
 
+  test "claims that wait behind the same line look again together, not each for itself" do
+    {type, [job]} = held_back("shared", 1)
+
+    waiting =
+      for n <- 1..20 do
+        task = Task.async(fn -> wait_in_line(type, "w-#{n}") end)
+        :erlang.trace(task.pid, true, [:receive])
+        task
+      end
+
+    Process.sleep(1_500)
+    # Ten times a second, whatever their number.
+    assert woken_times(0) in 5..45
+
+    assert :ok = complete(job)
+    assert [_one] = first_done(waiting, @prompt_ms)
+    Enum.each(waiting, &Task.shutdown(&1, :brutal_kill))
+  end
+
+  test "a claim that got its Flow leaves the others their next look" do
+    {type, jobs} = held_back("passed-on", 6)
+    waiting = for n <- 1..6, do: Task.async(fn -> wait_in_line(type, "w-#{n}") end)
+    Process.sleep(500)
+
+    for job <- jobs, do: assert(:ok = complete(job))
+    assert length(first_done(waiting, 1_500)) == 6
+    Enum.each(waiting, &Task.shutdown(&1, :brutal_kill))
+  end
+
+  # A line in each of `count` partitions, its first Flow claimed and its second
+  # held back by it.
+  defp held_back(name, count) do
+    type = "type-#{name}-#{System.unique_integer([:positive])}"
+
+    assert {:ok, _policy} =
+             FerricStore.flow_policy_set(type, states: %{"line" => %{mode: "fifo"}})
+
+    jobs =
+      for index <- 1..count do
+        partition = "#{type}-#{index}"
+
+        for order <- 1..2 do
+          assert :ok =
+                   FerricStore.flow_create("#{partition}-#{order}",
+                     type: type,
+                     state: "line",
+                     partition_key: partition
+                   )
+        end
+
+        assert {:ok, [job]} =
+                 FerricStore.flow_claim_due(type,
+                   worker: "first",
+                   state: "line",
+                   partition_key: partition
+                 )
+
+        job
+      end
+
+    {type, jobs}
+  end
+
+  defp complete(job) do
+    FerricStore.flow_complete(job.id, job.lease_token,
+      partition_key: job.partition_key,
+      fencing_token: job.fencing_token
+    )
+  end
+
+  defp wait_in_line(type, worker) do
+    FerricStore.flow_claim_due(type,
+      worker: worker,
+      state: "line",
+      partition_key: :any,
+      limit: 1,
+      block_ms: @block_ms
+    )
+  end
+
+  defp first_done(tasks, timeout_ms) do
+    for {_task, {:ok, {:ok, [_ | _] = jobs}}} <- Task.yield_many(tasks, timeout: timeout_ms),
+        job <- jobs,
+        do: job.id
+  end
+
   defp woken_times(count) do
     wake = Ferricstore.Flow.ClaimWaiters.message()
 
@@ -151,6 +273,14 @@ defmodule Ferricstore.Flow.ClaimWaitWakeTest do
 
   defp finish(:complete_many, _id, job),
     do: FerricStore.flow_complete_many(@partition, [item(job)])
+
+  # Completes on the Flow's own shard and answers with the records.
+  defp finish(:complete_many_items, id, job) do
+    opts = [terminal_local_only: true, return: :items]
+
+    assert {:ok, [%{id: ^id, state: "completed"}]} =
+             FerricStore.flow_complete_many(@partition, [item(job)], opts)
+  end
 
   defp finish(:fail_many, _id, job), do: FerricStore.flow_fail_many(@partition, [item(job)])
   defp finish(:cancel_many, _id, job), do: FerricStore.flow_cancel_many(@partition, [item(job)])

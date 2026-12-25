@@ -25,13 +25,16 @@ defmodule Ferricstore.Flow.PolicyPatch do
   # A misspelled option is refused: dropped, it would look installed.
   defp known_names(policy, names) do
     {outside_retention, policy} =
-      Map.split_with(policy, fn {key, _value} -> is_map_key(@retention_names, to_string(key)) end)
+      Map.split_with(policy, fn {key, _value} -> is_map_key(@retention_names, name(key)) end)
 
-    case Enum.find(Map.keys(policy), &(to_string(&1) not in names)) do
+    case Enum.find(Map.keys(policy), &(name(&1) not in names)) do
       nil -> policy |> put_retention(outside_retention) |> known_state_names()
-      unknown -> {:error, "ERR flow policy has no option #{unknown}"}
+      unknown -> {:error, "ERR flow policy has no option #{name(unknown)}"}
     end
   end
+
+  defp name(key) when is_binary(key) or is_atom(key), do: to_string(key)
+  defp name(key), do: inspect(key)
 
   defp put_retention(policy, outside) when map_size(outside) == 0, do: policy
 
@@ -39,16 +42,20 @@ defmodule Ferricstore.Flow.PolicyPatch do
   defp put_retention(policy, outside) do
     key = if is_map_key(policy, "retention"), do: "retention", else: :retention
 
-    case Map.get(policy, key, %{}) do
+    case Map.get(policy, key) do
+      # An empty keyword list, or none.
+      retention when retention in [nil, []] ->
+        policy |> Map.put(key, %{}) |> put_retention(outside)
+
       retention when is_map(retention) ->
-        said = Enum.map(Map.keys(retention), &to_string/1)
+        said = Enum.map(Map.keys(retention), &name/1)
 
         added =
-          for {name, value} <- outside,
-              name = Map.fetch!(@retention_names, to_string(name)),
-              to_string(name) not in said,
+          for {outside_name, value} <- outside,
+              inside_name = Map.fetch!(@retention_names, name(outside_name)),
+              name(inside_name) not in said,
               into: %{},
-              do: {name, value}
+              do: {inside_name, value}
 
         Map.put(policy, key, Map.merge(added, retention))
 

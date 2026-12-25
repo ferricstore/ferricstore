@@ -34,6 +34,27 @@ defmodule Ferricstore.FlowPolicyNamesTest do
     end
   end
 
+  test "an empty retention says nothing", %{type: type} do
+    for {empty, n} <- Enum.with_index([[], %{}, nil]) do
+      state = %{"retention" => empty, "retention_ttl_ms" => 30_000}
+
+      assert {:ok, %{retention: %{ttl_ms: 60_000}}} =
+               FerricStore.flow_policy_set("#{type}-#{n}",
+                 retention: empty,
+                 retention_ttl_ms: 60_000,
+                 states: %{"queued" => state}
+               )
+
+      assert {:ok, %{retention: %{ttl_ms: 30_000}}} =
+               FerricStore.flow_policy_get("#{type}-#{n}", state: "queued")
+    end
+  end
+
+  test "a name that is no text is refused, too", %{type: type} do
+    assert {:error, "ERR flow policy has no option {:a, 1}"} =
+             FerricStore.flow_policy_set(type, states: %{"queued" => %{{:a, 1} => 3}})
+  end
+
   test "a name no policy has is refused and installs nothing", %{type: type} do
     assert {:error, "ERR flow policy has no option max_retry"} =
              FerricStore.flow_policy_set(type, max_active_ms: 1_000, max_retry: 3)

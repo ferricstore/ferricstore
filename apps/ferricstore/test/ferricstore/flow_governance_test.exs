@@ -604,11 +604,12 @@ defmodule Ferricstore.FlowGovernanceTest do
                FerricStore.flow_governance_overview([scope: scope] ++ opts)
     end
 
+    # A decision that comes later still does not change when it expired.
     assert {:error, late} =
-             FerricStore.flow_approval_approve(id, approver: "admin", now_ms: 11_000)
+             FerricStore.flow_approval_approve(id, approver: "admin", now_ms: 15_000)
 
     assert late.message =~ "expired before it was decided"
-    assert {:ok, %{status: :expired}} = FerricStore.flow_approval_get(id)
+    assert {:ok, %{status: :expired, decided_at_ms: 11_000}} = FerricStore.flow_approval_get(id)
   end
 
   test "approval list filters pending requests and governance overview summarizes records" do

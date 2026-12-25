@@ -179,6 +179,45 @@ defmodule FerricstoreServer.Native.LaneBarrierReviewTest do
     assert receive_until_closed(socket) == [{1, 46}]
   end
 
+  test "that answer comes also with a control command waiting behind it" do
+    for attempt <- 1..5 do
+      socket = connect()
+      send_frames(socket, [command(1, 45, "PING", [])])
+      assert response(socket) == {1, 45, 0}
+
+      send_frames(socket, [
+        command(1, 46, "ACL", ["SETUSER", "default", "on"]),
+        set_name(0, 47)
+      ])
+
+      assert {1, 46} in receive_until_closed(socket), "no answer in attempt #{attempt}"
+    end
+  end
+
+  test "a change of rights stops what other lanes still have to run", %{keys: [key, other, _]} do
+    existing = connection_pids()
+    socket = connect()
+    connection_pid = wait_for_new_connection(existing)
+
+    send_frames(socket, [command(1, 60, "PING", []), command(2, 61, "PING", [])])
+    assert [_, _] = [response(socket), response(socket)]
+
+    send_frames(socket, [
+      command(1, 62, "DEBUG", ["SLEEP", "1"]),
+      command(1, 63, "SET", [key, "with old rights"]),
+      command(2, 64, "DEBUG", ["SLEEP", "1"]),
+      command(2, 65, "SET", [other, "with old rights"])
+    ])
+
+    Process.sleep(900)
+    send(connection_pid, {:acl_invalidate, :all, 1})
+
+    assert receive_until_closed(socket) == []
+    Process.sleep(300)
+    assert {:ok, nil} = FerricStore.get(key)
+    assert {:ok, nil} = FerricStore.get(other)
+  end
+
   test "a change of rights does not wait for a command that keeps running", %{keys: [list | _]} do
     existing = connection_pids()
     socket = connect()

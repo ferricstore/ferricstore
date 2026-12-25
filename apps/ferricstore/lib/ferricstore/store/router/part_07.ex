@@ -307,11 +307,9 @@ defmodule Ferricstore.Store.Router.Part07 do
               Enum.reverse(records, acc)
             )
 
-          {:error, reason} when acc != [] and reason != {:timeout, :unknown_outcome} ->
-            {:ok, Enum.reverse(acc)}
-
           {:error, _reason} = error ->
-            error
+            with :keep <- flow_claim_due_stopped(attrs, error, length(acc)),
+                 do: {:ok, Enum.reverse(acc)}
 
           other ->
             other
@@ -350,7 +348,7 @@ defmodule Ferricstore.Store.Router.Part07 do
             commands ->
               ctx
               |> pipeline_write_batch(commands)
-              |> flow_claim_due_partition_key_results(limit)
+              |> flow_claim_due_partition_key_results(attrs, limit)
           end
         end
       end
@@ -370,7 +368,8 @@ defmodule Ferricstore.Store.Router.Part07 do
             end
 
           commands ->
-            case pipeline_write_batch(ctx, commands) |> flow_claim_due_partition_key_results(1) do
+            case pipeline_write_batch(ctx, commands)
+                 |> flow_claim_due_partition_key_results(attrs, 1) do
               {:ok, []} -> flow_claim_due_partition_key_groups_one(ctx, rest, attrs)
               other -> other
             end
@@ -928,7 +927,7 @@ defmodule Ferricstore.Store.Router.Part07 do
 
       # Flows some shards gave are claimed, so another shard's error must not
       # hide them; an unknown outcome is reported, as its shard may have claimed.
-      defp flow_claim_due_partition_key_results(results, limit) do
+      defp flow_claim_due_partition_key_results(results, attrs, limit) do
         {records, failed} =
           Enum.reduce(results, {[], nil}, fn
             {:ok, records}, {acc, failed} when is_list(records) ->
@@ -941,12 +940,28 @@ defmodule Ferricstore.Store.Router.Part07 do
               {acc, failed || other}
           end)
 
-        case failed do
-          {:error, {:timeout, :unknown_outcome}} -> failed
-          failed when not is_nil(failed) and records == [] -> failed
-          _none -> {:ok, records |> Enum.reverse() |> Enum.take(limit)}
-        end
+        stopped =
+          if failed, do: flow_claim_due_stopped(attrs, failed, length(records)), else: :keep
+
+        if stopped == :keep,
+          do: {:ok, records |> Enum.reverse() |> Enum.take(limit)},
+          else: stopped
       end
+
+      # Flows a claim has already are given in spite of a later error. Under a
+      # running limit an unknown outcome is reported still: the claim gives back
+      # the places its Flows did not use, and that part may have used some.
+      @doc false
+      def flow_claim_due_stopped(_attrs, error, 0), do: error
+
+      def flow_claim_due_stopped(
+            %{governance_limit: %{}},
+            {:error, {:timeout, :unknown_outcome}} = unknown,
+            _count
+          ),
+          do: unknown
+
+      def flow_claim_due_stopped(_attrs, _error, _count), do: :keep
 
       defp flow_claim_due_auto_priorities(ctx, attrs, start_idx, priorities, limit, acc) do
         flow_claim_due_auto_priorities(ctx, attrs, start_idx, priorities, limit, acc, length(acc))
@@ -993,11 +1008,9 @@ defmodule Ferricstore.Store.Router.Part07 do
               count + record_count
             )
 
-          {:error, _reason} = error when count == 0 ->
-            error
-
-          {:error, _reason} ->
-            {:ok, Enum.reverse(acc)}
+          {:error, _reason} = error ->
+            with :keep <- flow_claim_due_stopped(attrs, error, count),
+                 do: {:ok, Enum.reverse(acc)}
 
           other ->
             other
@@ -1048,11 +1061,9 @@ defmodule Ferricstore.Store.Router.Part07 do
               count + record_count
             )
 
-          {:error, _reason} = error when count == 0 ->
-            error
-
-          {:error, _reason} ->
-            {:ok, Enum.reverse(acc)}
+          {:error, _reason} = error ->
+            with :keep <- flow_claim_due_stopped(attrs, error, count),
+                 do: {:ok, Enum.reverse(acc)}
 
           other ->
             other
@@ -1128,11 +1139,9 @@ defmodule Ferricstore.Store.Router.Part07 do
               progressed? or records != []
             )
 
-          {:error, _reason} = error when acc_count == 0 ->
-            error
-
-          {:error, _reason} ->
-            {:ok, Enum.reverse(acc), acc_count, progressed?}
+          {:error, _reason} = error ->
+            with :keep <- flow_claim_due_stopped(attrs, error, acc_count),
+                 do: {:ok, Enum.reverse(acc), acc_count, progressed?}
 
           other ->
             other
@@ -1176,11 +1185,9 @@ defmodule Ferricstore.Store.Router.Part07 do
               count + record_count
             )
 
-          {:error, _reason} = error when count == 0 ->
-            error
-
-          {:error, _reason} ->
-            {:ok, Enum.reverse(acc)}
+          {:error, _reason} = error ->
+            with :keep <- flow_claim_due_stopped(attrs, error, count),
+                 do: {:ok, Enum.reverse(acc)}
 
           other ->
             other

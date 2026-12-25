@@ -33,6 +33,8 @@ defmodule Ferricstore.Flow.SignalConditionTest do
     check_repeat_after_move()
     check_condition_alone()
     check_condition_in_a_batch()
+    check_condition_after_a_move_in_a_batch()
+    check_repeat_without_a_partition()
     check_empty_target()
     check_unknown_flow()
   end
@@ -101,6 +103,38 @@ defmodule Ferricstore.Flow.SignalConditionTest do
 
     assert %{version: 1} = flow(first)
     assert %{version: 2} = flow(second)
+  end
+
+  # The signals of a batch run in order, so each meets the state the one before it left.
+  defp check_condition_after_a_move_in_a_batch do
+    id = waiting_flow()
+
+    assert [:ok, :ok, {:error, "ERR flow state mismatch"}] =
+             batch([
+               {id, [signal: "go", if_state: "waiting", transition_to: "review"]},
+               {id, [signal: "paid", if_state: "review"]},
+               {id, [signal: "paid", if_state: "waiting"]}
+             ])
+
+    assert %{state: "review", version: 3} = flow(id)
+  end
+
+  # A Flow without a partition lives in one its id picks, and so do its signals.
+  defp check_repeat_without_a_partition do
+    id = "signal-condition-auto-#{System.unique_integer([:positive])}"
+    assert :ok = FerricStore.flow_create(id, type: "signal-condition", state: "waiting")
+    once = [signal: "go", if_state: "waiting", idempotency_key: "evt-4"]
+    assert :ok = FerricStore.flow_signal(id, once)
+
+    assert :ok =
+             FerricStore.flow_signal(id,
+               signal: "move",
+               if_state: "waiting",
+               transition_to: "review"
+             )
+
+    assert :ok = FerricStore.flow_signal(id, once)
+    assert {:ok, %{state: "review", version: 3}} = FerricStore.flow_get(id)
   end
 
   defp check_empty_target do
