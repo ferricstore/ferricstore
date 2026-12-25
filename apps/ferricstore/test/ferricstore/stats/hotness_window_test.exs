@@ -4,7 +4,8 @@ defmodule Ferricstore.Stats.HotnessWindowTest do
   alias Ferricstore.Stats.HotnessWindow
 
   # One hot read of "a" a second, and one cold read of "b" every ten.
-  defp counts(second), do: {second, div(second, 10), %{"a" => {second, 0}, "b" => {0, div(second, 10)}}}
+  defp counts(second),
+    do: {second, div(second, 10), %{"a" => {second, 0}, "b" => {0, div(second, 10)}}}
 
   defp sampled(seconds) do
     for second <- 10..seconds//10, reduce: HotnessWindow.new(0) do
@@ -30,7 +31,9 @@ defmodule Ferricstore.Stats.HotnessWindowTest do
     assert {5_000, {5, 0, %{"a" => {5, 0}}}} =
              HotnessWindow.last(HotnessWindow.new(0), 5_000, 60_000, counts(5))
 
-    assert {span, _counts} = HotnessWindow.last(sampled(9_000), 9_000_000, 7_200_000, counts(9_000))
+    assert {span, _counts} =
+             HotnessWindow.last(sampled(9_000), 9_000_000, 7_200_000, counts(9_000))
+
     assert span in 3_600_000..3_720_000
   end
 
