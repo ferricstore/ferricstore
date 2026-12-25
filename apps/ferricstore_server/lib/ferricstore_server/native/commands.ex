@@ -1865,8 +1865,7 @@ defmodule FerricstoreServer.Native.Commands do
   defp do_execute(@op_flow_info, payload, state),
     do: flow_type_opts_call(payload, state, &FerricStore.Impl.flow_info/3)
 
-  defp do_execute(@op_flow_policy_set, payload, state),
-    do: flow_type_opts_call(payload, state, &FerricStore.Impl.flow_policy_set/3)
+  defp do_execute(@op_flow_policy_set, payload, state), do: flow_policy_set_call(payload, state)
 
   defp do_execute(@op_flow_policy_get, payload, state),
     do: flow_type_opts_call(payload, state, &FerricStore.Impl.flow_policy_get/3)
@@ -1960,6 +1959,34 @@ defmodule FerricstoreServer.Native.Commands do
     else
       {:error, reason} -> {:bad_request, reason, state}
     end
+  end
+
+  # Options only a policy has; everywhere else they stay unknown.
+  @flow_policy_only_options %{
+    "governance" => :governance,
+    "retention" => :retention,
+    "version" => :version
+  }
+
+  defp flow_policy_set_call(payload, state) do
+    {policy_only, payload} = Map.split(payload, Map.keys(@flow_policy_only_options))
+
+    {nested_policy_only, nested} =
+      payload
+      |> Map.get("opts", %{})
+      |> option_map()
+      |> Map.split(Map.keys(@flow_policy_only_options))
+
+    policy_opts =
+      nested_policy_only
+      |> Map.merge(policy_only)
+      |> Enum.map(fn {name, value} -> {Map.fetch!(@flow_policy_only_options, name), value} end)
+
+    payload = if is_map_key(payload, "opts"), do: Map.put(payload, "opts", nested), else: payload
+
+    flow_type_opts_call(payload, state, fn ctx, type, opts ->
+      FerricStore.Impl.flow_policy_set(ctx, type, opts ++ policy_opts)
+    end)
   end
 
   defp flow_get_call(payload, state) do
@@ -3548,6 +3575,7 @@ defmodule FerricstoreServer.Native.Commands do
           "payload",
           "payload_max_bytes",
           "values",
+          "value_max_bytes",
           "deadline_ms"
         ]
       },
@@ -3774,6 +3802,8 @@ defmodule FerricstoreServer.Native.Commands do
           "max_active_ms",
           "retry",
           "retention",
+          "retention_ttl_ms",
+          "history_max_events",
           "states",
           "indexed_attributes",
           "indexed_state_meta",
@@ -4287,49 +4317,49 @@ defmodule FerricstoreServer.Native.Commands do
   end
 
   defp require_pos_integer(payload, key) do
-    case Map.get(payload, key) do
+    case native_integer(Map.get(payload, key)) do
       value when is_integer(value) and value > 0 -> {:ok, value}
       _ -> {:error, "ERR native field #{key} must be a positive integer"}
     end
   end
 
   defp require_non_neg_integer(payload, key) do
-    case Map.get(payload, key) do
+    case native_integer(Map.get(payload, key)) do
       value when is_integer(value) and value >= 0 -> {:ok, value}
       _ -> {:error, "ERR native field #{key} must be a non-negative integer"}
     end
   end
 
   defp require_integer(payload, key) do
-    case Map.get(payload, key) do
+    case native_integer(Map.get(payload, key)) do
       value when is_integer(value) -> {:ok, value}
       _ -> {:error, "ERR native field #{key} must be an integer"}
     end
   end
 
-  defp optional_integer(payload, key) do
-    case Map.get(payload, key) do
-      nil -> {:ok, nil}
-      value when is_integer(value) -> {:ok, value}
-      _ -> {:error, "ERR native field #{key} must be an integer"}
+  defp optional_integer(payload, key), do: optional_number(payload, key, &require_integer/2)
+
+  defp optional_non_neg_integer(payload, key),
+    do: optional_number(payload, key, &require_non_neg_integer/2)
+
+  defp optional_pos_integer(payload, key),
+    do: optional_number(payload, key, &require_pos_integer/2)
+
+  defp optional_number(payload, key, require) do
+    if is_nil(Map.get(payload, key)), do: {:ok, nil}, else: require.(payload, key)
+  end
+
+  # A client that passes a command's words through sends numbers as text, which
+  # commands without a typed form have always read. Only the plain form counts:
+  # "+5", "05" and " 5" are refused, as an integer reply never looks like that.
+  defp native_integer(value) when is_binary(value) and byte_size(value) <= 20 do
+    case Integer.parse(value) do
+      {integer, ""} -> if Integer.to_string(integer) == value, do: integer, else: value
+      _ -> value
     end
   end
 
-  defp optional_non_neg_integer(payload, key) do
-    case Map.get(payload, key) do
-      nil -> {:ok, nil}
-      value when is_integer(value) and value >= 0 -> {:ok, value}
-      _ -> {:error, "ERR native field #{key} must be a non-negative integer"}
-    end
-  end
-
-  defp optional_pos_integer(payload, key) do
-    case Map.get(payload, key) do
-      nil -> {:ok, nil}
-      value when is_integer(value) and value > 0 -> {:ok, value}
-      _ -> {:error, "ERR native field #{key} must be a positive integer"}
-    end
-  end
+  defp native_integer(value), do: value
 
   defp optional_boolean(payload, key) do
     case Map.get(payload, key, false) do
@@ -4339,10 +4369,7 @@ defmodule FerricstoreServer.Native.Commands do
   end
 
   defp optional_pos_integer(payload, key, default) do
-    case Map.get(payload, key, default) do
-      value when is_integer(value) and value > 0 -> {:ok, value}
-      _ -> {:error, "ERR native field #{key} must be a positive integer"}
-    end
+    if is_map_key(payload, key), do: require_pos_integer(payload, key), else: {:ok, default}
   end
 
   defp require_any(payload, key) do

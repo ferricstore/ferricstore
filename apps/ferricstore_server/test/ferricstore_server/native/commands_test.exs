@@ -40,7 +40,9 @@ defmodule FerricstoreServer.Native.CommandsTest do
   @op_mset 0x0105
   @op_cas 0x0106
   @op_lock 0x0107
+  @op_extend 0x0109
   @op_ratelimit_add 0x010A
+  @op_fetch_or_compute 0x010B
   @op_fetch_or_compute_result 0x010C
   @op_hset 0x0110
   @op_hgetall 0x0113
@@ -1781,6 +1783,54 @@ defmodule FerricstoreServer.Native.CommandsTest do
              Commands.execute(
                @op_flow_policy_set,
                %{"type" => type, "max_active_ms" => 30_000},
+               state()
+             )
+  end
+
+  test "FLOW.POLICY.SET takes every option its schema names" do
+    type = "native-policy-all-#{System.unique_integer([:positive, :monotonic])}"
+
+    all = %{
+      "expected_generation" => 0,
+      "replace" => false,
+      "max_active_ms" => 30_000,
+      "retry" => %{"max_retries" => 2},
+      "retention" => %{"ttl_ms" => 60_000},
+      "history_max_events" => 500,
+      "states" => %{"queued" => %{"mode" => "fifo"}},
+      "indexed_attributes" => ["tenant"],
+      "indexed_state_meta" => "version",
+      "version" => "v7",
+      "governance" => %{"mode" => "ledger"}
+    }
+
+    {:ok, %{schemas: schemas}, _state} = Commands.execute(@op_options, %{}, state())
+
+    assert schemas["FLOW.POLICY.SET"]["fields"] --
+             (Map.keys(all) ++ ["type", "retention_ttl_ms", "deadline_ms"]) == []
+
+    for {payload, n} <- [
+          {all, 1},
+          {%{"opts" => Map.delete(all, "expected_generation")}, 2},
+          {%{"retention_ttl_ms" => 60_000}, 3}
+        ] do
+      assert {:ok, policy, _state} =
+               Commands.execute(@op_flow_policy_set, Map.put(payload, "type", type), state())
+
+      assert %{
+               generation: ^n,
+               version: "v7",
+               max_active_ms: 30_000,
+               retry: %{max_retries: 2},
+               retention: %{ttl_ms: 60_000, history_max_events: 500},
+               governance: %{mode: _mode}
+             } = policy
+    end
+
+    assert {:bad_request, "ERR native unknown flow option retention", _state} =
+             Commands.execute(
+               @op_flow_create,
+               %{"id" => type, "type" => type, "retention" => %{}},
                state()
              )
   end
@@ -5759,6 +5809,44 @@ defmodule FerricstoreServer.Native.CommandsTest do
                %{"key" => key, "window_ms" => 1_000, "max" => 5},
                state()
              )
+  end
+
+  test "typed commands read a number that a client sent as text" do
+    key = "native:text-number:#{System.unique_integer([:positive])}"
+    execute = fn opcode, payload -> Commands.execute(opcode, payload, state()) end
+
+    assert {:ok, _reply, _state} =
+             execute.(@op_lock, %{"key" => key, "owner" => "w", "ttl_ms" => "60000"})
+
+    assert {:ok, _reply, _state} =
+             execute.(@op_extend, %{"key" => key, "owner" => "w", "ttl_ms" => "90000"})
+
+    assert {:ok, ["allowed", 2, 3, _reset_ms], _state} =
+             execute.(@op_ratelimit_add, %{
+               "key" => key <> ":limit",
+               "window_ms" => "1000",
+               "max" => "5",
+               "count" => "2"
+             })
+
+    assert {:ok, ["compute", _hint, _token], _state} =
+             execute.(@op_fetch_or_compute, %{"key" => key <> ":cache", "ttl_ms" => "1000"})
+
+    for refused <- [
+          "",
+          "0",
+          "-1",
+          "+5",
+          "05",
+          " 5",
+          "5 ",
+          "1.5",
+          "five",
+          String.duplicate("9", 40)
+        ] do
+      assert {:bad_request, "ERR native field ttl_ms must be a positive integer", _state} =
+               execute.(@op_lock, %{"key" => key, "owner" => "w", "ttl_ms" => refused})
+    end
   end
 
   defp state(overrides \\ %{}) do

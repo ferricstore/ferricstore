@@ -15,7 +15,7 @@ defmodule Ferricstore.Flow.Policy do
          {:ok, response_state} <- optional_binary_or_nil(opts, :state, nil),
          {:ok, expected_generation} <- optional_expected_generation(opts),
          {:ok, replace?} <- optional_boolean(opts, :replace, false),
-         patch <- PolicyPatch.from_opts(opts) do
+         {:ok, patch} <- PolicyPatch.from_opts(opts) do
       do_set(ctx, type, patch, response_state, expected_generation, replace?)
     end
   end
