@@ -140,10 +140,11 @@ defmodule Ferricstore.Commands.StreamXreadBlockTest do
       Stream.handle("XADD", [key, "1-0", "f", "v"], store)
 
       # $ means: only entries added after this command. Since no new entries
-      # exist, it should signal blocking.
+      # exist, it should signal blocking, from the last id of now: "$" read
+      # again after the next entry would skip that entry.
       result = Stream.handle("XREAD", ["BLOCK", "100", "STREAMS", key, "$"], store)
 
-      assert match?({:block, 100, [{^key, "$"}], :infinity}, result)
+      assert result == {:block, 100, [{key, "1-0"}], :infinity}
     end
 
     test "XREAD BLOCK with $ resolves last ID correctly" do

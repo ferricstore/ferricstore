@@ -311,9 +311,23 @@ defmodule FerricstoreServer.Native.Blocking do
     result
   end
 
+  # A waiting XREAD reads again from the ids "$" stood for when it began. They
+  # come last in the raw arguments, one for each stream.
+  defp waiting_stream_read({:xread, args}, stream_ids) when is_list(args) do
+    ids = Enum.map(stream_ids, fn {_key, id} -> id end)
+    {:xread, Enum.drop(args, -length(ids)) ++ ids}
+  end
+
+  defp waiting_stream_read({:xread, count, block, _stream_ids}, stream_ids),
+    do: {:xread, count, block, stream_ids}
+
+  defp waiting_stream_read(ast, _stream_ids), do: ast
+
   defp run_stream_read(ast, store) do
     case Dispatcher.dispatch_ast(ast, store) do
       {:block, timeout_ms, stream_ids, _count} ->
+        ast = waiting_stream_read(ast, stream_ids)
+
         try do
           wait_for_stream(stream_ids, timeout_ms, store, fn ->
             case Dispatcher.dispatch_ast(ast, store) do
