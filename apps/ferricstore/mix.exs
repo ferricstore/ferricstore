@@ -1,7 +1,7 @@
 defmodule Ferricstore.MixProject do
   use Mix.Project
 
-  @version "0.12.26"
+  @version "0.12.27"
 
   def project do
     [
