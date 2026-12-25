@@ -7,6 +7,7 @@ defmodule FerricstoreServer.AuthRateLimiterTest do
   alias FerricstoreServer.Acl
   alias FerricstoreServer.AuthRateLimiter
   alias FerricstoreServer.Acl.Password
+  alias Ferricstore.Test.ShardHelpers
 
   setup do
     {:ok, _} = Application.ensure_all_started(:ferricstore_server)
@@ -370,8 +371,16 @@ defmodule FerricstoreServer.AuthRateLimiterTest do
     ref = Process.monitor(holder)
     assert_receive {:DOWN, ^ref, :process, ^holder, _reason}
 
-    %{entries: entries} = :sys.get_state(AuthRateLimiter)
-    assert %{count: 1, in_flight: 0} = Map.fetch!(entries, {:ip, "10.5.2.1"})
+    # The limiter hears of the exit on its own, perhaps later than this test.
+    ShardHelpers.eventually(
+      fn ->
+        %{entries: entries} = :sys.get_state(AuthRateLimiter)
+        match?(%{count: 1, in_flight: 0}, Map.fetch!(entries, {:ip, "10.5.2.1"}))
+      end,
+      "the abandoned reservation is not settled",
+      500,
+      10
+    )
 
     assert :ok = AuthRateLimiter.check(peer, "abandoned-user")
     assert {:error, retry_after_ms} = AuthRateLimiter.check(peer, "abandoned-user")
