@@ -196,6 +196,20 @@ defmodule Ferricstore.Flow.ClaimWaiters do
 
   def schedule_ready(_type, _state, _priority, _partition_key, _due_at_ms, _count), do: :ok
 
+  @doc false
+  # `schedule_ready/6`, unless that wake-up is scheduled already: for a waiting
+  # claim that looks again, which would otherwise count one Flow many times.
+  @spec schedule_ready_once(binary(), term(), term(), term(), integer(), pos_integer()) :: :ok
+  def schedule_ready_once(type, state, priority, partition_key, due_at_ms, count)
+      when is_binary(type) and is_integer(due_at_ms) do
+    ensure_timer_table()
+    timer_key = {type, state, priority, partition_key, scheduled_due_at_ms(due_at_ms)}
+
+    if :ets.member(@timer_table, timer_key),
+      do: :ok,
+      else: schedule_ready(type, state, priority, partition_key, due_at_ms, count)
+  end
+
   @spec notify_scheduled_ready(tuple()) :: non_neg_integer()
   def notify_scheduled_ready(timer_key) when is_tuple(timer_key) do
     ensure_timer_table()

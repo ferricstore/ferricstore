@@ -1,11 +1,13 @@
 defmodule Ferricstore.Flow.Signal do
   @moduledoc false
 
-  alias Ferricstore.Flow.{Keys, ScopeBinding}
+  alias Ferricstore.Cluster.Relay
+  alias Ferricstore.Flow.{ClaimWake, Keys, ScopeBinding, SignalDigest}
   alias Ferricstore.Flow.Telemetry, as: FlowTelemetry
   alias Ferricstore.Store.Router
 
   @max_ref_size 4_096
+  @state_mismatch {:error, "ERR flow state mismatch"}
 
   @doc false
   def run(ctx, id, opts) when is_binary(id) and is_list(opts) do
@@ -14,7 +16,7 @@ defmodule Ferricstore.Flow.Signal do
     result =
       with {:ok, attrs} <- attrs(id, opts),
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :signal, attrs) do
-        Router.flow_signal(ctx, attrs)
+        write(ctx, attrs)
       end
 
     FlowTelemetry.observe(:signal, started, result, %{flow_id: id, _count: 1})
@@ -26,12 +28,82 @@ defmodule Ferricstore.Flow.Signal do
   def run(_ctx, _id, _opts), do: {:error, "ERR flow opts must be a keyword list"}
 
   @doc false
+  # Sends a signal to its Flow's shard, unless the answer is already known.
+  def write(ctx, attrs) do
+    known_answer(ctx, attrs) ||
+      ctx |> Router.flow_signal(attrs) |> ClaimWake.after_signal(ctx, attrs)
+  end
+
+  @doc false
+  def write_many(ctx, attrs_list) do
+    known = Enum.map(attrs_list, &known_answer(ctx, &1))
+
+    written =
+      Router.flow_signal_batch(
+        ctx,
+        for({attrs, nil} <- Enum.zip(attrs_list, known), do: attrs)
+      )
+
+    merge_answers(known, written)
+  end
+
+  defp merge_answers([nil | known], [answer | written]),
+    do: [answer | merge_answers(known, written)]
+
+  defp merge_answers([answer | known], written), do: [answer | merge_answers(known, written)]
+  defp merge_answers([], []), do: []
+
+  # The shard answers a repeat from feature level 5 and an IF_STATE without a
+  # TRANSITION_TO from level 13. A server whose level was never raised gets the
+  # same answers here: a repeat is one this node has seen applied, and a server
+  # on its own always knows its Flow's state.
+  defp known_answer(ctx, %{id: id} = attrs) when is_binary(id) do
+    key = Map.get(attrs, :idempotency_key)
+    condition? = Map.get(attrs, :if_state) != nil and Map.get(attrs, :transition_to) == nil
+
+    if (is_binary(key) and key != "") or condition? do
+      with stored_flow when is_binary(stored_flow) <-
+             Router.flow_get(ctx, id, Map.get(attrs, :partition_key)) do
+        case stored_digest(ctx, attrs, key) do
+          nil ->
+            if condition? and Relay.peers() == [], do: refused_condition(stored_flow, attrs)
+
+          digest ->
+            if SignalDigest.same?(digest, attrs), do: :ok
+        end
+      else
+        _missing_or_unavailable -> nil
+      end
+    end
+  end
+
+  defp known_answer(_ctx, _attrs), do: nil
+
+  defp stored_digest(ctx, %{id: id} = attrs, key) when is_binary(key) and key != "" do
+    case Router.get(ctx, Keys.signal_idempotency_key(id, key, Map.get(attrs, :partition_key))) do
+      digest when is_binary(digest) -> digest
+      _missing_or_unavailable -> nil
+    end
+  end
+
+  defp stored_digest(_ctx, _attrs, _key), do: nil
+
+  defp refused_condition(stored_flow, %{if_state: if_state}) do
+    case Ferricstore.Flow.decode_record(stored_flow) do
+      %{state: state} -> if state not in List.wrap(if_state), do: @state_mismatch
+      _unreadable -> nil
+    end
+  rescue
+    _unreadable -> nil
+  end
+
+  @doc false
   def attrs(id, opts) do
     with :ok <- validate_opts(opts),
          :ok <- validate_id(id),
          {:ok, signal} <- required_binary(opts, :signal),
          {:ok, if_state} <- optional_signal_states(opts),
-         {:ok, transition_to} <- optional_binary_or_nil(opts, :transition_to, nil),
+         {:ok, transition_to} <- optional_state(opts, :transition_to),
          :ok <- reject_running_state_transition(transition_to),
          {:ok, idempotency_key} <- optional_binary_or_nil(opts, :idempotency_key, nil),
          :ok <- validate_ref_size(:idempotency_key, idempotency_key),
@@ -107,6 +179,14 @@ defmodule Ferricstore.Flow.Signal do
       nil -> {:ok, nil}
       value when is_binary(value) -> {:ok, value}
       _ -> {:error, "ERR flow #{key} must be a string"}
+    end
+  end
+
+  defp optional_state(opts, key) do
+    case Keyword.get(opts, key) do
+      nil -> {:ok, nil}
+      value when is_binary(value) and value != "" -> {:ok, value}
+      _ -> {:error, "ERR flow #{key} must be a non-empty string"}
     end
   end
 

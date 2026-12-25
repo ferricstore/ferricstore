@@ -14,7 +14,7 @@ defmodule Ferricstore.Flow.Schedule do
 
   alias Ferricstore.CommandTime
   alias Ferricstore.Flow
-  alias Ferricstore.Flow.{ClaimDueAPI, Internal, InternalLimits, Keys, MutationAttrs}
+  alias Ferricstore.Flow.{ClaimDueAPI, ClaimWake, Internal, InternalLimits, Keys, MutationAttrs}
 
   alias Ferricstore.Flow.Schedule.{
     Catchup,
@@ -1307,7 +1307,7 @@ defmodule Ferricstore.Flow.Schedule do
     result =
       ctx
       |> Router.flow_schedule_replace(attrs)
-      |> Flow.notify_claim_waiters_after_write(attrs, :state)
+      |> ClaimWake.after_create(attrs)
 
     case result do
       :ok -> {:ok, view(%{id: flow_id, state: state, payload: definition})}

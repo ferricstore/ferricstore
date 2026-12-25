@@ -41,10 +41,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowGovernanceLimit do
       end
 
       # Older releases leave the idle credits of other shards where they are.
-      defp flow_limit_gather?(state) do
-        do_get(state, Ferricstore.Cluster.FeatureLevel.key(13)) ==
-          Ferricstore.Cluster.FeatureLevel.marker()
-      end
+      defp flow_limit_gather?(state), do: feature_level_13?(state)
 
       defp flow_limit_dispatch(state, key, owner, %{op: :lease} = attrs) do
         case CreditLease.grant(owner, attrs.shard_id, attrs.amount,

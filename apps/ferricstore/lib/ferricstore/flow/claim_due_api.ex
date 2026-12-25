@@ -20,6 +20,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     ClaimWaiters,
     Fork,
     Internal,
+    NamedValueReturn,
     PayloadReturn,
     StorageScope
   }
@@ -41,6 +42,9 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                                         :flow_claim_due_cold_schedule_horizon_ms,
                                         24 * 60 * 60 * 1_000
                                       )
+  # How often a waiting claim looks for leases that began after its wait did, and
+  # for a Flow whose wake-up it missed.
+  @wait_recheck_ms Application.compile_env(:ferricstore, :flow_claim_due_wait_recheck_ms, 2_000)
 
   def claim_due(ctx, type, opts) when is_binary(type) and is_list(opts) do
     started = flow_start_time()
@@ -110,7 +114,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
          :ok <- validate_deadline(now, lease_ms, :lease_ms),
          {:ok, return_mode} <- optional_claim_return(opts),
          {:ok, payload_return} <- PayloadReturn.options(opts, return_mode == :records),
-         {:ok, named_values} <- named_value_return_opts(opts),
+         {:ok, named_values} <- NamedValueReturn.options(opts),
          {:ok, reclaim_expired?} <- optional_boolean(opts, :reclaim_expired, true),
          {:ok, reclaim_ratio} <- optional_reclaim_ratio(opts),
          {:ok, governance_limit} <-
@@ -202,6 +206,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                     type,
                     wait_opts_with_horizon(scoped_wait_opts, deadline)
                   )
+
+                  schedule_next_lease_end(ctx, type, scoped_wait_opts)
 
                   wait_loop(
                     ctx,
@@ -313,6 +319,54 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
 
   def schedule_next_due(_ctx, _type, _opts), do: :ok
 
+  # A claim that takes over running Flows is also woken when the next lease
+  # ends. Every waiting claim does this for itself, so that claiming a Flow, the
+  # hot path, schedules nothing.
+  defp schedule_next_lease_end(ctx, type, opts) do
+    with {:ok, state_filter} <- optional_claim_states(opts),
+         true <- claims_running?(state_filter, opts),
+         {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
+         {:ok, priority} <- optional_priority_or_nil(opts) do
+      Ferricstore.Flow.ClaimWaiterScheduler.schedule_next_lease_end(
+        ctx,
+        type,
+        state_filter,
+        priority,
+        partition_keys || partition_key
+      )
+    else
+      _no_lease_to_wait_for -> :ok
+    end
+  end
+
+  defp recheck(ctx, type, opts) do
+    with {:ok, state_filter} <- optional_claim_states(opts),
+         {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
+         {:ok, priority} <- optional_priority_or_nil(opts) do
+      Ferricstore.Flow.ClaimWaiterScheduler.recheck(
+        ctx,
+        type,
+        state_filter,
+        priority,
+        partition_keys || partition_key,
+        claims_running?(state_filter, opts)
+      )
+    else
+      _invalid -> :ok
+    end
+  end
+
+  defp claims_running?("running", _opts), do: true
+
+  defp claims_running?(_state_filter, opts) do
+    with {:ok, reclaim_expired?} <- optional_boolean(opts, :reclaim_expired, true),
+         {:ok, reclaim_ratio} <- optional_reclaim_ratio(opts) do
+      reclaim_expired? and reclaim_ratio > 0
+    else
+      _invalid -> false
+    end
+  end
+
   defp validate_wait_footprint(state, partition_filter) when is_list(partition_filter) do
     case StorageScope.scoped_auto_partition_scope(partition_filter) do
       {:ok, _scope} -> ClaimFilter.validate_footprint(state, :auto)
@@ -401,6 +455,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                   wait_opts_with_horizon(scoped_wait_opts, deadline)
                 )
 
+                schedule_next_lease_end(ctx, type, scoped_wait_opts)
+
                 wait_loop(
                   ctx,
                   type,
@@ -418,11 +474,26 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
             other
         end
     after
-      # The node that wrote a flow wakes waiters on every member
-      # (`Ferricstore.Cluster.Relay`), but a wake-up to a member it was not
-      # connected to is lost: claim once more before answering empty.
-      wait_ms ->
-        result_resolved(ctx, type, opts, expected_metadata, :block)
+      min(wait_ms, @wait_recheck_ms) ->
+        if wait_ms > @wait_recheck_ms do
+          recheck(ctx, type, scoped_wait_opts)
+
+          wait_loop(
+            ctx,
+            type,
+            opts,
+            scoped_wait_opts,
+            expected_metadata,
+            deadline,
+            keys,
+            limit
+          )
+        else
+          # The node that wrote a flow wakes waiters on every member
+          # (`Ferricstore.Cluster.Relay`), but a wake-up to a member it was not
+          # connected to is lost: claim once more before answering empty.
+          result_resolved(ctx, type, opts, expected_metadata, :block)
+        end
     end
   end
 
@@ -979,29 +1050,6 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     case Application.get_env(:ferricstore, :flow_max_claim_limit, @default_max_claim_limit) do
       value when is_integer(value) and value > 0 -> value
       _ -> @default_max_claim_limit
-    end
-  end
-
-  defp named_value_return_opts(opts) do
-    case Keyword.fetch(opts, :values) do
-      :error -> {:ok, nil}
-      {:ok, true} -> {:ok, :all}
-      {:ok, false} -> {:ok, []}
-      {:ok, name} when is_binary(name) and name != "" -> {:ok, [name]}
-      {:ok, names} when is_list(names) -> normalize_named_value_names(names)
-      {:ok, _other} -> {:error, "ERR flow values must be true, false, a name, or a name list"}
-    end
-  end
-
-  defp normalize_named_value_names(names) do
-    names
-    |> Enum.reduce_while({:ok, []}, fn
-      name, {:ok, acc} when is_binary(name) and name != "" -> {:cont, {:ok, [name | acc]}}
-      _bad, {:ok, _acc} -> {:halt, {:error, "ERR flow value name must be a non-empty string"}}
-    end)
-    |> case do
-      {:ok, normalized} -> {:ok, normalized |> Enum.reverse() |> Enum.uniq()}
-      {:error, _reason} = error -> error
     end
   end
 

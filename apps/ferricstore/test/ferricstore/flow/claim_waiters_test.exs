@@ -9,7 +9,7 @@ defmodule Ferricstore.Flow.ClaimWaitersTest do
   @table :ferricstore_flow_claim_waiters
   @timer_table :ferricstore_flow_claim_waiter_timers
   @source_path Path.expand("../../../lib/ferricstore/flow/claim_waiters.ex", __DIR__)
-  @flow_source_path Path.expand("../../../lib/ferricstore/flow.ex", __DIR__)
+  @wake_source_path Path.expand("../../../lib/ferricstore/flow/claim_wake.ex", __DIR__)
   @waiter_registration_timeout_ms 5_000
 
   setup do
@@ -95,7 +95,7 @@ defmodule Ferricstore.Flow.ClaimWaitersTest do
   end
 
   test "flow retry wake gate does not scan all blocked waiters" do
-    source = File.read!(@flow_source_path)
+    source = File.read!(@wake_source_path)
 
     refute source =~ "ClaimWaiters.total_count() > 0",
            "Flow write hot paths should use an O(1) waiter presence check, not total_count/0"
@@ -104,7 +104,7 @@ defmodule Ferricstore.Flow.ClaimWaitersTest do
   end
 
   test "flow delayed wake gate checks only matching waiter keys" do
-    source = File.read!(@flow_source_path)
+    source = File.read!(@wake_source_path)
 
     refute source =~ "ClaimWaiters.count(&1) > 0",
            "delayed Flow wake checks must not prune/scan all waiters per ready key"

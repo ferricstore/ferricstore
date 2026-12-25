@@ -63,18 +63,23 @@ defmodule Ferricstore.Flow.ValueHydration do
   def named_value_records(_ctx, records, nil), do: records
   def named_value_records(_ctx, [], _names), do: []
 
-  def named_value_records(ctx, records, :all) do
+  def named_value_records(ctx, records, {:limited, names, max_bytes}),
+    do: named_value_records(ctx, records, names, max_bytes)
+
+  def named_value_records(ctx, records, names), do: named_value_records(ctx, records, names, nil)
+
+  defp named_value_records(ctx, records, :all, max_bytes) do
     names =
       records
       |> Enum.flat_map(fn record -> Map.keys(Codec.flow_record_value_refs(record)) end)
       |> Enum.uniq()
 
-    named_value_records(ctx, records, names)
+    named_value_records(ctx, records, names, max_bytes)
   end
 
-  def named_value_records(_ctx, records, []), do: records
+  defp named_value_records(_ctx, records, [], _max_bytes), do: records
 
-  def named_value_records(ctx, records, names) when is_list(names) do
+  defp named_value_records(ctx, records, names, max_bytes) when is_list(names) do
     ref_entries =
       records
       |> Enum.with_index()
@@ -99,11 +104,16 @@ defmodule Ferricstore.Flow.ValueHydration do
 
     values =
       fetchable_refs
-      |> then(&ValueStore.raw_mget(ctx, &1))
+      |> then(&named_value_mget(ctx, &1, max_bytes))
       |> map_fetched_values(fetchable_refs)
 
-    hydrate_named_values(records, ref_entries, values)
+    hydrate_named_values(records, ref_entries, values, max_bytes)
   end
+
+  defp named_value_mget(ctx, refs, nil), do: ValueStore.raw_mget(ctx, refs)
+
+  defp named_value_mget(ctx, refs, max_bytes),
+    do: ValueStore.raw_mget_with_file_refs(ctx, refs, file_ref_payload_threshold(max_bytes))
 
   @doc false
   def __map_fetched_values_for_test__(refs, results), do: map_fetched_values(results, refs)
@@ -122,36 +132,59 @@ defmodule Ferricstore.Flow.ValueHydration do
 
   @doc false
   def __hydrate_named_values_for_test__(records, ref_entries, values),
-    do: hydrate_named_values(records, ref_entries, values)
+    do: hydrate_named_values(records, ref_entries, values, nil)
 
-  defp hydrate_named_values(records, ref_entries, values) do
-    decoded_values = Map.new(values, fn {ref, value} -> {ref, decode_named_value(value)} end)
+  # A record gets the values it has and, for each value over the limit, its size
+  # and that it was left out.
+  defp hydrate_named_values(records, ref_entries, values, max_bytes) do
+    decoded_values =
+      Map.new(values, fn {ref, value} -> {ref, named_value_outcome(value, max_bytes)} end)
 
-    {values_by_record, errors_by_record} =
-      Enum.reduce(ref_entries, {%{}, %{}}, fn {idx, name, ref}, {value_acc, error_acc} ->
+    outcomes_by_record =
+      Enum.reduce(ref_entries, %{}, fn {idx, name, ref}, acc ->
         case Map.get(decoded_values, ref, :missing) do
-          {:ok, value} ->
-            next_values =
-              Map.update(value_acc, idx, %{name => value}, &Map.put(&1, name, value))
-
-            {next_values, error_acc}
-
-          {:error, message} ->
-            {value_acc, Map.put_new(error_acc, idx, message)}
-
-          :missing ->
-            {value_acc, error_acc}
+          {:ok, value} -> put_outcome(acc, idx, :values, name, value)
+          {:omitted, size} -> put_omitted_outcome(acc, idx, name, size)
+          {:error, message} -> put_error_outcome(acc, idx, message)
+          :missing -> acc
         end
       end)
 
     records
     |> Enum.with_index()
     |> Enum.map(fn {record, idx} ->
-      record
-      |> maybe_put_named_values(Map.get(values_by_record, idx))
-      |> maybe_put_named_values_error(Map.get(errors_by_record, idx))
+      Map.merge(record, Map.get(outcomes_by_record, idx, %{}))
     end)
   end
+
+  defp put_outcome(outcomes, idx, field, name, value) do
+    Map.update(outcomes, idx, %{field => %{name => value}}, fn fields ->
+      Map.update(fields, field, %{name => value}, &Map.put(&1, name, value))
+    end)
+  end
+
+  defp put_omitted_outcome(outcomes, idx, name, size) do
+    outcomes
+    |> put_outcome(idx, :value_omitted, name, true)
+    |> put_outcome(idx, :value_sizes, name, size)
+  end
+
+  defp put_error_outcome(outcomes, idx, message) do
+    Map.update(
+      outcomes,
+      idx,
+      %{values_error: message},
+      &Map.put_new(&1, :values_error, message)
+    )
+  end
+
+  defp named_value_outcome({:file_ref, _path, _offset, size}, _max_bytes), do: {:omitted, size}
+
+  defp named_value_outcome(value, max_bytes)
+       when is_binary(value) and is_integer(max_bytes) and byte_size(value) > max_bytes,
+       do: {:omitted, byte_size(value)}
+
+  defp named_value_outcome(value, _max_bytes), do: decode_named_value(value)
 
   defp decode_named_value(value) when is_binary(value) do
     case Codec.decode_value_result(value) do
@@ -164,14 +197,6 @@ defmodule Ferricstore.Flow.ValueHydration do
     do: {:error, "ERR storage read failed"}
 
   defp decode_named_value(_value), do: :missing
-
-  defp maybe_put_named_values(record, values) when is_map(values) and map_size(values) > 0,
-    do: Map.put(record, :values, values)
-
-  defp maybe_put_named_values(record, _values), do: record
-
-  defp maybe_put_named_values_error(record, nil), do: record
-  defp maybe_put_named_values_error(record, message), do: Map.put(record, :values_error, message)
 
   @doc false
   def __apply_value_result_for_test__(record, kind, ref, value, max_bytes),

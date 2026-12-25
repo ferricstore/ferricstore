@@ -379,7 +379,9 @@ Important options:
   Use a specific value when a parent can spawn more than one group.
 * `:wait` - `:all`, `:any`, or `:none`. Default is `:all`.
 * `:wait_state` - parent state while waiting. Default is `"waiting_children"`
-  for `:all` and `:any`.
+  for `:all` and `:any`. With `:none` the parent goes to its `:on_success`
+  state at once and is due there (from cluster feature level 13; below it, move
+  it on with a transition or a signal).
 * `:on_all_ok` / `:on_success` / `:success` - parent state when child group
   succeeds.
 * `:on_any_error` / `:on_failure` / `:failure` - parent state when child group
@@ -387,7 +389,9 @@ Important options:
 * `:child_failure_policy` / `:on_child_failed` - `:fail_parent` or `:ignore`.
   Default is `:fail_parent`.
 * `:on_parent_closed` - `:cancel_children` or `:abandon_children`. Default is
-  `:cancel_children`.
+  `:cancel_children`: children that still run are cancelled when the parent
+  ends, or when their group's wait is over, such as the others of a group that
+  waits for `:any`. The children of a spawn that itself ends the parent run on.
 
 Query children:
 
@@ -515,7 +519,7 @@ SDK read helpers map directly to Flow read APIs:
 BillingFlow.get(id)
 BillingFlow.get(id, payload: true)
 BillingFlow.history(id)
-BillingFlow.history(id, include_cold: true)
+BillingFlow.history(id, include_cold: false)
 BillingFlow.list(:created, count: 100)
 BillingFlow.by_parent(parent_id, count: 100)
 BillingFlow.by_root(root_id, count: 100)
@@ -525,6 +529,10 @@ BillingFlow.stuck()
 BillingFlow.children(parent_job)
 BillingFlow.waiting_children(parent_job)
 ```
+
+`history/2` returns all kept events. `include_cold: false` leaves out what is
+stored on disk only, which by default is every event: it is for types whose
+`history_hot_max_events` keeps some in memory.
 
 These are embedded Elixir conveniences backed by the same indexed read
 operators. Native SDKs must use `FLOW.QUERY`; the former record-collection wire

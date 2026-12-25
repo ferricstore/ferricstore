@@ -122,7 +122,7 @@ defmodule Ferricstore.Flow.PipelineClaimDueCommand do
     |> maybe_put_keyword(:now_ms, now)
     |> maybe_put_keyword(:partition_key, partition_key)
     |> maybe_put_keyword(:partition_keys, partition_keys)
-    |> maybe_put_keyword(:values, named_values)
+    |> Keyword.merge(Ferricstore.Flow.NamedValueReturn.to_opts(named_values))
   end
 
   defp validate_opts(opts, allowed) do

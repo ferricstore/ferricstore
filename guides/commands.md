@@ -184,6 +184,20 @@ The limit is measured from Flow creation, is type-level rather than state-level,
 and includes queued, scheduled, running, and retry time. An overdue Flow fails
 with history reason `max_active_ms`.
 
+`FLOW.CLAIM_DUE ... BLOCK 5000` waits up to five seconds for work and returns as
+soon as there is some: a Flow another command creates or moves to the claimed
+state, one whose `RUN_AT` comes, a parent whose last child ends, or a running
+Flow whose worker let its lease run out. `BLOCK 0` waits without end.
+
+`FLOW.GET` and claims return named values with `VALUE <name>`. With
+`VALUE_MAX_BYTES 65536` a value over that size stays out of `values`; the reply
+lists it in `value_omitted`, with its size in `value_sizes`, and
+`FLOW.VALUE.MGET` reads it when it is needed.
+
+An approval that nobody decided before it expired reads as `expired`, in
+`FLOW.APPROVAL.GET`, `FLOW.APPROVAL.LIST` and the counts of
+`FLOW.GOVERNANCE.OVERVIEW`.
+
 Configure execution ordering independently for each state in the type policy:
 
 ```text
@@ -243,8 +257,7 @@ documented in `guides/flow-elixir-sdk.md`.
 |---------|-----------|
 | `ZRANGE` | `BYLEX` reads every member of the set to answer the range |
 | `ZADD`/`ZINCRBY` | Scores must be finite: `+inf`, `-inf` and `inf` answer `ERR value is not a valid float` (Redis stores them). They remain valid as range bounds |
-| `SCAN` | Cursor is key-based (alphabetic position), not an opaque integer |
-| `HSCAN`/`SSCAN`/`ZSCAN` | Cursor is an integer offset into the scanned list |
+| `SCAN`, `HSCAN`/`SSCAN`/`ZSCAN` | The cursor is an opaque text, not a number. Start with `0`, pass each reply's cursor back as it is, and stop at `0`. A page can be empty before the end |
 | `FLUSHDB`/`FLUSHALL` | `ASYNC`/`SYNC` accepted but both execute synchronously; true async reclaim happens during Bitcask merge |
 | `UNLINK` | Semantically identical to `DEL` -- async reclaim is deferred to Bitcask merge |
 | `OBJECT ENCODING` | Returns type-specific logical encodings (`"embstr"`, `"raw"`, `"hashtable"`, `"quicklist"`, `"skiplist"`, `"stream"`) rather than exposing internal storage layouts |
@@ -1111,7 +1124,7 @@ Returns stream metadata as a map.
 | `XINFO CONSUMERS` | `XINFO CONSUMERS key group` | A map per consumer: `name`, `pending`, `idle`, `inactive` (both since its last delivery) |
 | `XCLAIM` | `XCLAIM key group consumer min-idle-time id [id ...] [IDLE ms] [TIME unix-ms] [RETRYCOUNT count] [FORCE] [JUSTID] [LASTID id]` | Claimed entries, or IDs with JUSTID (which counts no delivery). An entry the stream no longer holds leaves the pending list instead |
 | `XAUTOCLAIM` | `XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]` | `[next start, claimed, deleted IDs]`; looks at up to 10 entries per one it claims |
-| `XGROUP DESTROY` | `XGROUP DESTROY key group` | 1, or 0 for no such group |
+| `XGROUP DESTROY` | `XGROUP DESTROY key group` | 1, or 0 for no such group. A missing stream is an error. Needs feature level 11, as do the three below |
 | `XGROUP CREATECONSUMER` | `XGROUP CREATECONSUMER key group consumer` | 1, or 0 when it exists |
 | `XGROUP DELCONSUMER` | `XGROUP DELCONSUMER key group consumer` | The consumer's pending entries, which leave the pending list |
 | `XGROUP SETID` | `XGROUP SETID key group id\|$ [ENTRIESREAD n]` | `ENTRIESREAD` is accepted and not tracked |
@@ -1177,11 +1190,11 @@ SORT_RO refuses STORE. Inside MULTI both need level 12.
 
 | Command | Syntax | Return | Notes |
 |---------|--------|--------|-------|
-| `RENAME` | `RENAME key newkey` | `+OK` or error | Copies value+TTL, deletes old |
-| `RENAMENX` | `RENAMENX key newkey` | `1` (renamed) or `0` (dest exists) | Same key returns 0 |
-| `COPY` | `COPY source dest [REPLACE]` | `1` (success) or error | REPLACE overwrites existing dest |
+| `RENAME` | `RENAME key newkey` | `+OK`, or `ERR no such key` | Copies value+TTL, deletes old |
+| `RENAMENX` | `RENAMENX key newkey` | `1` (renamed) or `0` (dest exists), or `ERR no such key` | Same key returns 0 |
+| `COPY` | `COPY source dest [REPLACE]` | `1` (copied), or `0` (no such source, or dest exists without REPLACE) | REPLACE overwrites existing dest |
 
-**Note:** These move or copy any type, with its TTL. Keys must share a slot on a cluster. One command moves at most the per-command member bound (4,096 by default); from feature level 11 RENAME, RENAMENX and COPY move up to 100,000 members and 64 MiB, and are refused whole past that.
+**Note:** These move or copy any type, with its TTL. Both keys must hash to the same slot, on a single server too: give them the same `{tag}`, as in `{user:42}:draft` and `{user:42}:live`. Otherwise they answer `CROSSSLOT`. One command moves at most the per-command member bound (4,096 by default); from feature level 11 RENAME, RENAMENX and COPY move up to 100,000 members and 64 MiB, and are refused whole past that.
 
 ### SCAN
 
@@ -1192,7 +1205,7 @@ Cursor-based key iteration with optional MATCH pattern, COUNT hint, and TYPE fil
 | **Protocol command** | `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]` |
 | **Return** | `[next_cursor, [key, ...]]` |
 
-**FerricStore behavior:** Cursor is the last key seen (alphabetic). `"0"` starts from the beginning. The prefix index is used for `prefix:*` patterns for O(matching) performance. Internal compound keys (H:, S:, Z:, T:, VM:, V:) are filtered out.
+**FerricStore behavior:** The cursor is an opaque text: `"0"` starts from the beginning, each reply's cursor asks for the next page, and `"0"` in a reply is the end. A page can be empty before that. The prefix index is used for `prefix:*` patterns for O(matching) performance. Internal compound keys (H:, S:, Z:, T:, VM:, V:) are filtered out.
 
 ### RANDOMKEY / DBSIZE / KEYS
 
@@ -1443,7 +1456,7 @@ Sliding window rate limiter. Routed through `Router.ratelimit_add/4`.
 |---|---|
 | **Protocol command** | `RATELIMIT.ADD key window_ms max_count [count]` |
 | **Embedded API** | `FerricStore.ratelimit_add(key, window_ms, max)` |
-| **Return** | Array: `[allowed (0\|1), current_count, remaining, retry_after_ms]` |
+| **Return** | Array: `["allowed", count, remaining, ms until the window ends]`, or `["denied", count, remaining, retry_after_ms]` |
 | **Default count** | 1 |
 
 ### FETCH_OR_COMPUTE
@@ -1464,6 +1477,27 @@ Returns diagnostic metadata about a key.
 |---|---|
 | **Protocol command** | `FERRICSTORE.KEY_INFO key` |
 | **Return** | Array: `[type, T, value_size, N, ttl_ms, N, hot_cache_status, hot\|cold, last_write_shard, N]` |
+
+### FERRICSTORE.HOTNESS
+
+Counts reads served from memory (hot) and from disk (cold), in all and for the
+key prefixes with the most cold reads. A prefix is the part before the first `:`.
+
+| | |
+|---|---|
+| **Protocol command** | `FERRICSTORE.HOTNESS [TOP n] [WINDOW seconds]` |
+| **Return** | Flat array of names and values: `hot_reads`, `cold_reads`, `hot_read_pct`, `cold_reads_per_second`, `top_n`, then `prefix`, `hot`, `cold`, `cold_pct` for each prefix |
+
+The counts are those since the start of the server or `CONFIG RESETSTAT`. With
+`WINDOW` they are those of about the last seconds, and `window_seconds` says how
+many they really span: the server remembers its counters every ten seconds (every
+minute beyond the last two) for an hour.
+
+```text
+> FERRICSTORE.HOTNESS TOP 1 WINDOW 60
+hot_reads 1200 cold_reads 45 hot_read_pct 96.39 cold_reads_per_second 0.70
+top_n 1 window_seconds 64 prefix user hot 1000 cold 40 cold_pct 3.85
+```
 
 ### FERRICSTORE.DOCTOR
 
@@ -1716,6 +1750,6 @@ traffic.
 9. **Group commit** -- writes are batched for higher throughput. Individual write latency includes the batch window (default 1ms). Use hash tags `{tag}` to colocate related keys on the same shard for maximum batching -- see [Best Practices](best-practices.md).
 10. **HLC timestamps** -- expiry uses Hybrid Logical Clock timestamps instead of wall-clock time. Monotonic even during clock skew.
 11. **Compound key storage** -- hash fields, set members, and zset members are stored as individual Bitcask entries with structured key prefixes, enabling O(1) field-level access without deserializing the entire data structure.
-12. **SCAN cursor** -- uses alphabetic key position, a key-position cursor rather than an opaque hash-table cursor. Functionally equivalent but cursor values differ.
+12. **SCAN cursor** -- an opaque text that holds a key position, where Redis has a number. Pass it back as it is.
 13. **OBJECT ENCODING** -- returns type-specific encodings (`"embstr"`, `"raw"`, `"hashtable"`, `"quicklist"`, `"skiplist"`, `"stream"`) and does not expose implementation-specific internal encodings such as `ziplist`, `listpack`, or `intset`.
 14. **INFO sections** -- includes FerricStore-specific sections: `raft`, `bitcask`, `ferricstore`, `keydir_analysis`, `namespace_config`.

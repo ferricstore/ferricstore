@@ -10,6 +10,67 @@ All notable changes to FerricStore will be documented here.
   them. The container image was not affected. The package also compiles its
   native code from source again, for platforms without a prebuilt binary.
 
+Feature level 13 is new. The entries marked with it need
+`CLUSTER.FEATURES.RAISE 13` once every node runs this release
+([Upgrading a Cluster](guides/deployment.md#upgrading-a-cluster)).
+
+Flow claims and limits:
+
+- A running limit (`limits: %{"running" => 10}` in a Flow policy) lets as many
+  Flows run as it says. A claim spent places before it knew how many Flows it
+  would get, and the ones left over, those of a refused claim and those of
+  another shard's lease stayed taken until the lease ended, so workers were
+  refused with places free. Places other shards hold and do not use are given
+  to whoever asks from level 13.
+- A claim that already took some Flows returns them when a later part of it is
+  refused. They ran until their lease ended, and no worker knew of them.
+- A waiting claim (`FLOW.CLAIM_DUE ... BLOCK`) wakes for every way a Flow gets
+  ready: transitions, signals, rewinds, pipelines, spawned children, a parent
+  whose last child ended, and a lease that ran out. Only creates, retries and
+  `RUN_AT` woke it before; with `BLOCK 0` it could wait without end.
+- A claim that waits behind a FIFO line or a full limit looks again every 100
+  ms, where it had retried hundreds of times a second.
+- A governance refusal, such as `GOVERNANCE_LIMIT_EXCEEDED`, no longer has the
+  keys `code`, `retryable` and `safe_to_retry` twice in its reply. SDKs refused
+  to decode it and reported a broken connection.
+
+Flow commands:
+
+- `FLOW.SIGNAL` with `IF_STATE` and no `TRANSITION_TO` is refused for a Flow in
+  another state. The condition was ignored. In a cluster this needs level 13.
+- A repeated signal with the same `IDEMPOTENCY_KEY` answers OK again at every
+  feature level.
+- `VALUE_MAX_BYTES` works in `FLOW.GET` and `FLOW.CLAIM_DUE`: a named value over
+  it is left out, and the reply names it in `value_omitted` with its size in
+  `value_sizes`. The option was ignored, and unknown in the text form.
+- `FLOW.POLICY.SET` takes `retention_ttl_ms`, `history_max_events` and
+  `history_hot_max_events` beside `retention`, and refuses a name that no policy
+  has. Such names were dropped in silence, and the native `retention`,
+  `governance` and `version` fields were refused.
+- An approval that nobody decided in time reads as `expired`, in the lists and
+  counts too. It stayed `pending`.
+- A parent that spawns children with `WAIT none` can be claimed in its `SUCCESS`
+  state (level 13). It had no due time, so no worker got it.
+- A finished group of children cancels its own remaining children only, not
+  those of the parent's other groups (level 13).
+- A spawn that ends its own parent tells the grandparent and cancels the
+  children of the parent's earlier spawns.
+
+Other commands:
+
+- `XREAD BLOCK` from `$` returns the entry that ends its wait. It read `$` again
+  after the entry arrived, and waited on.
+- `ACL SETUSER` and `ACL LOAD` answer before they close the connections whose
+  rights changed. A client that changed its own rights lost the reply.
+- `LOCK`, `EXTEND`, `RATELIMIT.ADD`, `FETCH_OR_COMPUTE` and the other typed
+  native commands read numbers sent as text (`"1000"`), as `EXPIRE` does.
+- `FERRICSTORE.HOTNESS WINDOW <seconds>` counts the reads of about the last
+  seconds and says how many in `window_seconds`. It answered the counts since
+  the start whatever the window.
+- `CMS.MERGE` and the other `CMS` commands name a missing sketch (`ERR CMS: key
+  does not exist`) where they answered `enoent` or a width mismatch, and
+  `FETCH_OR_COMPUTE` says that a value was not computed in time.
+
 ## 0.12.26 - 2026-12-23
 
 - Over HTTP in MessagePack, a batch command that refuses one of its items, such

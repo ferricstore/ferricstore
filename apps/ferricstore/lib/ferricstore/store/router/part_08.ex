@@ -338,6 +338,10 @@ defmodule Ferricstore.Store.Router.Part08 do
            else: Ferricstore.Bitcask.NIF.flow_records_terminal_after_noop_dirty(binaries)
       end
 
+      @doc false
+      # For each stored Flow, whether its end concerns no parent and no children.
+      def flow_terminal_after_noop_flags(values), do: flow_terminal_many_noop_flags(values)
+
       defp flow_terminal_many_noop_flags(values) do
         binaries = for value <- values, is_binary(value), do: value
 

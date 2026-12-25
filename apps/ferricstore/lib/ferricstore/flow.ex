@@ -2,17 +2,14 @@ defmodule Ferricstore.Flow do
   @moduledoc false
 
   alias Ferricstore.CommandTime
-  alias Ferricstore.Cluster.Relay
-  alias Ferricstore.Flow.ClaimWaiters
+  alias Ferricstore.Flow.ClaimWake
   alias Ferricstore.Flow.Codec
+  alias Ferricstore.Flow.NamedValueReturn
   alias Ferricstore.Flow.PayloadReturn
   alias Ferricstore.Flow.RecordProjection
   alias Ferricstore.Flow.ScopeBinding
   alias Ferricstore.Flow.Telemetry, as: FlowTelemetry
   alias Ferricstore.Store.Router
-
-  @default_priority 0
-  @claim_waiter_min_wake_budget_per_ready_bucket 8
 
   def create(ctx, id, opts) when is_binary(id) and is_list(opts) do
     started = flow_start_time()
@@ -22,7 +19,7 @@ defmodule Ferricstore.Flow do
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :create, attrs) do
         ctx
         |> Router.flow_create(attrs)
-        |> maybe_notify_claim_waiters(attrs, :state)
+        |> ClaimWake.after_create(attrs)
       end
 
     FlowTelemetry.observe(:create, started, result, %{
@@ -402,7 +399,7 @@ defmodule Ferricstore.Flow do
         {:ok, scoped_attrs} ->
           ctx
           |> Router.flow_create_batch(scoped_attrs)
-          |> maybe_notify_claim_waiters(scoped_attrs, :state)
+          |> ClaimWake.after_create(scoped_attrs)
 
         {:error, _reason} = error ->
           List.duplicate(error, length(valid_attrs))
@@ -449,11 +446,11 @@ defmodule Ferricstore.Flow do
 
           result
           |> then(&{:ok, &1})
-          |> maybe_notify_claim_waiters(attrs_list, :state)
+          |> ClaimWake.after_create(attrs_list)
         else
           ctx
           |> Router.flow_create_many(partition_key, attrs_list)
-          |> maybe_notify_claim_waiters(attrs_list, :state)
+          |> ClaimWake.after_create(attrs_list)
         end
       end
 
@@ -475,7 +472,7 @@ defmodule Ferricstore.Flow do
       with {:ok, attrs} <-
              Ferricstore.Flow.MutationAttrs.spawn_children_attrs(parent_id, children, opts),
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :spawn_children, attrs) do
-        Router.flow_spawn_children(ctx, attrs)
+        ctx |> Router.flow_spawn_children(attrs) |> ClaimWake.after_spawn(ctx, attrs)
       end
 
     FlowTelemetry.observe(:spawn_children, started, result, %{flow_id: parent_id, _count: 1})
@@ -495,7 +492,7 @@ defmodule Ferricstore.Flow do
          :ok <- validate_opts(opts),
          :ok <- Ferricstore.Flow.Internal.reject_reserved_id(id, opts),
          {:ok, payload_return} <- PayloadReturn.options(opts, false),
-         {:ok, named_values} <- named_value_return_opts(opts),
+         {:ok, named_values} <- NamedValueReturn.options(opts),
          {:ok, partition_key} <- optional_partition_key(opts),
          {:ok, physical_partition_key, expected_metadata} <-
            ScopeBinding.bind_read_partition(ctx, :runs, id, partition_key) do
@@ -517,7 +514,7 @@ defmodule Ferricstore.Flow do
          :ok <- validate_opts(opts),
          :ok <- Ferricstore.Flow.Internal.reject_reserved_id(id, opts),
          {:ok, payload_return} <- PayloadReturn.options(opts, false),
-         {:ok, named_values} <- named_value_return_opts(opts),
+         {:ok, named_values} <- NamedValueReturn.options(opts),
          {:ok, partition_key} <- optional_partition_key(opts),
          {:ok, physical_partition_key, expected_metadata} <-
            ScopeBinding.bind_resolved_read_partition(id, partition_key, expected_metadata) do
@@ -572,11 +569,6 @@ defmodule Ferricstore.Flow do
   defdelegate reclaim(ctx, type, opts), to: Ferricstore.Flow.ClaimDueAPI
 
   @doc false
-  def notify_claim_waiters_after_write(result, attrs, state_key) do
-    maybe_notify_claim_waiters(result, attrs, state_key)
-  end
-
-  @doc false
   defdelegate claim_due_wait_registration(type, opts),
     to: Ferricstore.Flow.ClaimDueAPI,
     as: :wait_registration
@@ -584,229 +576,13 @@ defmodule Ferricstore.Flow do
   @doc false
   defdelegate claim_due_wait_keys(type, opts), to: Ferricstore.Flow.ClaimDueAPI, as: :wait_keys
 
-  defp maybe_notify_claim_waiters(result, attrs, state_key) when is_map(attrs) do
-    maybe_notify_claim_waiters(result, [attrs], state_key)
-  end
-
-  defp maybe_notify_claim_waiters({:ok, results} = result, attrs_list, state_key)
-       when is_list(results) and is_list(attrs_list) do
-    if claim_waiters_anywhere?(),
-      do: notify_successful_claim_waiter_hints(results, attrs_list, state_key)
-
-    result
-  end
-
-  defp maybe_notify_claim_waiters(results, attrs_list, state_key)
-       when is_list(results) and is_list(attrs_list) do
-    if claim_waiters_anywhere?(),
-      do: notify_successful_claim_waiter_hints(results, attrs_list, state_key)
-
-    results
-  end
-
-  defp maybe_notify_claim_waiters(result, attrs_list, state_key) when is_list(attrs_list) do
-    if flow_write_succeeded?(result) and claim_waiters_anywhere?() do
-      attrs_list
-      |> Enum.reduce([], fn attrs, hints ->
-        case claim_waiter_hint(attrs, state_key) do
-          nil -> hints
-          hint -> [hint | hints]
-        end
-      end)
-      |> notify_claim_waiter_hints()
-    end
-
-    result
-  end
-
-  defp notify_successful_claim_waiter_hints(results, attrs_list, state_key) do
-    case successful_claim_waiter_hints(results, attrs_list, state_key, []) do
-      {:ok, hints} ->
-        notify_claim_waiter_hints(hints)
-
-      :mismatch ->
-        0
-    end
-  end
-
-  defp successful_claim_waiter_hints([], [], _state_key, hints), do: {:ok, hints}
-
-  defp successful_claim_waiter_hints([result | results], [attrs | attrs_list], state_key, hints) do
-    hints =
-      if flow_write_succeeded?(result) do
-        case claim_waiter_hint(attrs, state_key) do
-          nil -> hints
-          hint -> [hint | hints]
-        end
-      else
-        hints
-      end
-
-    successful_claim_waiter_hints(results, attrs_list, state_key, hints)
-  end
-
-  defp successful_claim_waiter_hints(_results, _attrs_list, _state_key, _hints), do: :mismatch
-
-  defp maybe_notify_retry_claim_waiters(result, ctx, attrs) when is_map(attrs) do
-    if flow_write_succeeded?(result) and claim_waiters_anywhere?() do
-      notify_claim_waiters_from_current_record(ctx, attrs)
-    end
-
-    result
-  end
-
-  defp maybe_notify_retry_claim_waiters(result, ctx, attrs_list) when is_list(attrs_list) do
-    if flow_write_succeeded?(result) and claim_waiters_anywhere?() do
-      Enum.each(attrs_list, &notify_claim_waiters_from_current_record(ctx, &1))
-    end
-
-    result
-  end
-
-  defp notify_claim_waiters_from_current_record(ctx, %{id: id} = attrs) when is_binary(id) do
-    case Router.flow_get(ctx, id, Map.get(attrs, :partition_key)) do
-      value when is_binary(value) ->
-        case safe_decode_record(value) do
-          {:ok, record} when is_map(record) -> notify_claim_waiters_for_record(record)
-          _other -> :ok
-        end
-
-      _other ->
-        :ok
-    end
-  end
-
-  defp notify_claim_waiters_from_current_record(_ctx, _attrs), do: :ok
-
-  defp notify_claim_waiters_for_record(
-         %{type: type, state: state, next_run_at_ms: next_run_at_ms} = record
-       )
-       when is_binary(type) and is_binary(state) and is_integer(next_run_at_ms) do
-    priority = Map.get(record, :priority, @default_priority)
-    partition_key = Map.get(record, :partition_key)
-    now = now_ms()
-
-    hint =
-      if next_run_at_ms <= now,
-        do: {:ready, {type, state, priority, partition_key, 1}},
-        else: {:scheduled, {type, state, priority, partition_key, next_run_at_ms, 1}}
-
-    Relay.forward_claim_hints([hint])
-
-    cond do
-      next_run_at_ms <= now ->
-        ClaimWaiters.notify_ready(type, state, priority, partition_key, 1)
-
-      claim_waiters_waiting_for?(type, state, priority, partition_key) ->
-        ClaimWaiters.schedule_ready(type, state, priority, partition_key, next_run_at_ms, 1)
-
-      true ->
-        :ok
-    end
-  end
-
-  defp notify_claim_waiters_for_record(_record), do: :ok
-
-  defp claim_waiters_waiting_for?(type, state, priority, partition_key) do
-    type
-    |> ClaimWaiters.ready_keys(state, priority, partition_key)
-    |> Enum.any?(&ClaimWaiters.has_live_waiter?/1)
-  end
-
   @doc false
   defdelegate schedule_claim_due_waiter_next_due(ctx, type, opts),
     to: Ferricstore.Flow.ClaimDueAPI,
     as: :schedule_next_due
 
-  defp flow_write_succeeded?(:ok), do: true
-  defp flow_write_succeeded?({:ok, _value}), do: true
-
-  defp flow_write_succeeded?(results) when is_list(results),
-    do: Enum.all?(results, &flow_write_succeeded?/1)
-
-  defp flow_write_succeeded?(_result), do: false
-
-  defp claim_waiter_hint(attrs, state_key) do
-    type = Map.get(attrs, :type)
-    state = claim_ready_state(attrs, state_key)
-    priority = Map.get(attrs, :priority, @default_priority)
-    partition_key = Map.get(attrs, :partition_key)
-    limit = max(Map.get(attrs, :limit, 1), 1)
-
-    if is_binary(type) do
-      case Map.get(attrs, :run_at_ms) do
-        run_at_ms when is_integer(run_at_ms) ->
-          if run_at_ms <= (Map.get(attrs, :now_ms) || now_ms()) do
-            {:ready, {type, state, priority, partition_key, limit}}
-          else
-            {:scheduled, {type, state, priority, partition_key, run_at_ms, limit}}
-          end
-
-        _run_at_ms ->
-          {:ready, {type, state, priority, partition_key, limit}}
-      end
-    end
-  end
-
-  defp claim_ready_state(attrs, state_key) when is_atom(state_key), do: Map.get(attrs, state_key)
-  defp claim_ready_state(_attrs, state), do: state
-
-  # Blocked claims wait in each node's own registry, so the node that wrote a
-  # Flow wakes its own and sends the wake-up to the other members
-  # (`Ferricstore.Cluster.Relay`).
-  defp claim_waiters_anywhere?, do: ClaimWaiters.any_waiters?() or Relay.peers() != []
-
-  defp notify_claim_waiter_hints(hints) do
-    Relay.forward_claim_hints(hints)
-    notify_claim_waiter_hints_here(hints)
-  end
-
   @doc false
-  # Wakes this node's blocked claims for wake-ups another member relayed.
-  @spec wake_relayed_claim_waiters(list()) :: non_neg_integer()
-  def wake_relayed_claim_waiters(hints) when is_list(hints) do
-    if ClaimWaiters.any_waiters?(),
-      do: hints |> Enum.filter(&claim_waiter_hint?/1) |> notify_claim_waiter_hints_here(),
-      else: 0
-  end
-
-  defp claim_waiter_hint?({:ready, {type, state, _priority, _partition_key, limit}}),
-    do: is_binary(type) and is_binary(state) and is_integer(limit)
-
-  defp claim_waiter_hint?({:scheduled, {type, state, _priority, _partition_key, run_at, limit}}),
-    do: is_binary(type) and is_binary(state) and is_integer(run_at) and is_integer(limit)
-
-  defp claim_waiter_hint?(_hint), do: false
-
-  defp notify_claim_waiter_hints_here(hints) do
-    {ready, scheduled} =
-      Enum.reduce(hints, {[], %{}}, fn
-        {:ready, hint}, {ready, scheduled} ->
-          {[hint | ready], scheduled}
-
-        {:scheduled, hint}, {ready, scheduled} ->
-          {ready, Map.update(scheduled, hint, 1, &(&1 + 1))}
-      end)
-
-    notified =
-      ClaimWaiters.notify_ready_many(ready, @claim_waiter_min_wake_budget_per_ready_bucket)
-
-    Enum.each(scheduled, fn
-      {{type, state, priority, partition_key, run_at_ms, limit}, occurrences} ->
-        if claim_waiters_waiting_for?(type, state, priority, partition_key) do
-          ClaimWaiters.schedule_ready(
-            type,
-            state,
-            priority,
-            partition_key,
-            run_at_ms,
-            limit * occurrences
-          )
-        end
-    end)
-
-    notified
-  end
+  defdelegate wake_relayed_claim_waiters(hints), to: ClaimWake, as: :wake_relayed
 
   def extend_lease(ctx, id, lease_token, opts \\ [])
       when is_binary(id) and is_binary(lease_token) and is_list(opts) do
@@ -834,7 +610,7 @@ defmodule Ferricstore.Flow do
     result =
       with {:ok, attrs} <- Ferricstore.Flow.MutationAttrs.complete_attrs(id, lease_token, opts),
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :complete, attrs) do
-        Router.flow_complete(ctx, attrs)
+        ctx |> Router.flow_complete(attrs) |> ClaimWake.after_end(ctx, attrs)
       end
       |> normalize_committed_error()
       |> maybe_release_governance_limit(ctx, opts)
@@ -878,6 +654,7 @@ defmodule Ferricstore.Flow do
           end
 
         complete_result
+        |> ClaimWake.after_end(ctx, attrs_list)
         |> maybe_release_many_governance_limit(ctx, opts, length(attrs_list))
         |> maybe_return_many_ok_on_success(return_mode)
       end
@@ -901,7 +678,7 @@ defmodule Ferricstore.Flow do
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :transition, attrs) do
         ctx
         |> Router.flow_transition(attrs)
-        |> maybe_notify_claim_waiters(attrs, :to_state)
+        |> ClaimWake.after_move(ctx, attrs)
       end
 
     FlowTelemetry.observe(:transition, started, result, %{
@@ -943,11 +720,11 @@ defmodule Ferricstore.Flow do
             ctx
             |> Router.flow_transition_batch(attrs_list)
             |> then(&{:ok, &1})
-            |> maybe_notify_claim_waiters(attrs_list, :to_state)
+            |> ClaimWake.after_move(ctx, attrs_list)
           else
             ctx
             |> Router.flow_transition_many(partition_key, attrs_list)
-            |> maybe_notify_claim_waiters(attrs_list, :to_state)
+            |> ClaimWake.after_move(ctx, attrs_list)
           end
 
         maybe_return_many_ok_on_success(transition_result, return_mode)
@@ -1045,8 +822,13 @@ defmodule Ferricstore.Flow do
       |> Enum.map(fn {_idx, attrs} -> attrs end)
       |> then(fn attrs_list ->
         case ScopeBinding.bind_mutations(ctx, :transition_batch, attrs_list) do
-          {:ok, scoped_attrs} -> Router.flow_transition_batch(ctx, scoped_attrs)
-          {:error, _reason} = error -> List.duplicate(error, length(attrs_list))
+          {:ok, scoped_attrs} ->
+            ctx
+            |> Router.flow_transition_batch(scoped_attrs)
+            |> ClaimWake.after_move(ctx, scoped_attrs)
+
+          {:error, _reason} = error ->
+            List.duplicate(error, length(attrs_list))
         end
       end)
 
@@ -1156,7 +938,6 @@ defmodule Ferricstore.Flow do
           command: fn op ->
             Ferricstore.Flow.PipelineWriteCommand.command(op, command_callbacks)
           end,
-          notify: &maybe_notify_claim_waiters/3,
           observe: &FlowTelemetry.observe_batch/3,
           terminal_batch: terminal_batch
         })
@@ -1240,7 +1021,7 @@ defmodule Ferricstore.Flow do
     command_callbacks = %{
       optional_now_ms: &optional_now_ms/1,
       payload_return_opts: &PayloadReturn.options/2,
-      named_value_return_opts: &named_value_return_opts/1
+      named_value_return_opts: &NamedValueReturn.options/1
     }
 
     {results, stats} =
@@ -1291,7 +1072,7 @@ defmodule Ferricstore.Flow do
         ctx
         |> Router.flow_retry(attrs)
         |> maybe_release_governance_limit(ctx, opts)
-        |> maybe_notify_retry_claim_waiters(ctx, attrs)
+        |> ClaimWake.after_move(ctx, attrs)
       end
 
     FlowTelemetry.observe(:retry, started, result, %{flow_id: id, _count: 1})
@@ -1307,7 +1088,7 @@ defmodule Ferricstore.Flow do
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :reschedule, attrs) do
         ctx
         |> Router.flow_reschedule(attrs)
-        |> maybe_notify_claim_waiters(attrs, :state)
+        |> ClaimWake.after_move(ctx, attrs)
       end
 
     FlowTelemetry.observe(:reschedule, started, result, %{flow_id: id, _count: 1})
@@ -1343,7 +1124,7 @@ defmodule Ferricstore.Flow do
 
         retry_result
         |> maybe_release_many_governance_limit(ctx, opts, length(attrs_list))
-        |> maybe_notify_retry_claim_waiters(ctx, attrs_list)
+        |> ClaimWake.after_move(ctx, attrs_list)
         |> maybe_return_many_ok_on_success(return_mode)
       end
 
@@ -1360,7 +1141,7 @@ defmodule Ferricstore.Flow do
     result =
       with {:ok, attrs} <- Ferricstore.Flow.MutationAttrs.fail_attrs(id, lease_token, opts),
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :fail, attrs) do
-        Router.flow_fail(ctx, attrs)
+        ctx |> Router.flow_fail(attrs) |> ClaimWake.after_end(ctx, attrs)
       end
       |> maybe_release_governance_limit(ctx, opts)
 
@@ -1394,6 +1175,7 @@ defmodule Ferricstore.Flow do
           end
 
         fail_result
+        |> ClaimWake.after_end(ctx, attrs_list)
         |> maybe_release_many_governance_limit(ctx, opts, length(attrs_list))
         |> maybe_return_many_ok_on_success(return_mode)
       end
@@ -1410,7 +1192,7 @@ defmodule Ferricstore.Flow do
     result =
       with {:ok, attrs} <- Ferricstore.Flow.MutationAttrs.cancel_attrs(id, opts),
            {:ok, attrs} <- ScopeBinding.bind_mutation(ctx, :cancel, attrs) do
-        Router.flow_cancel(ctx, attrs)
+        ctx |> Router.flow_cancel(attrs) |> ClaimWake.after_end(ctx, attrs)
       end
       |> maybe_release_governance_limit(ctx, opts)
 
@@ -1444,6 +1226,7 @@ defmodule Ferricstore.Flow do
           end
 
         cancel_result
+        |> ClaimWake.after_end(ctx, attrs_list)
         |> maybe_release_many_governance_limit(ctx, opts, length(attrs_list))
         |> maybe_return_many_ok_on_success(return_mode)
       end
@@ -1465,7 +1248,7 @@ defmodule Ferricstore.Flow do
            {:ok, attrs} <- Ferricstore.Flow.RewindTarget.attach(ctx, attrs) do
         ctx
         |> Router.flow_rewind(attrs)
-        |> maybe_notify_claim_waiters(attrs, :any)
+        |> ClaimWake.after_move(ctx, attrs)
       end
 
     FlowTelemetry.observe(:rewind, started, result, %{flow_id: id, _count: 1})
@@ -1829,29 +1612,6 @@ defmodule Ferricstore.Flow do
     case Keyword.get(opts, key, default) do
       value when is_boolean(value) -> {:ok, value}
       _ -> {:error, "ERR flow #{key} must be a boolean"}
-    end
-  end
-
-  defp named_value_return_opts(opts) do
-    case Keyword.fetch(opts, :values) do
-      :error -> {:ok, nil}
-      {:ok, true} -> {:ok, :all}
-      {:ok, false} -> {:ok, []}
-      {:ok, name} when is_binary(name) and name != "" -> {:ok, [name]}
-      {:ok, names} when is_list(names) -> normalize_named_value_names(names)
-      {:ok, _other} -> {:error, "ERR flow values must be true, false, a name, or a name list"}
-    end
-  end
-
-  defp normalize_named_value_names(names) do
-    names
-    |> Enum.reduce_while({:ok, []}, fn
-      name, {:ok, acc} when is_binary(name) and name != "" -> {:cont, {:ok, [name | acc]}}
-      _bad, {:ok, _acc} -> {:halt, {:error, "ERR flow value name must be a non-empty string"}}
-    end)
-    |> case do
-      {:ok, normalized} -> {:ok, normalized |> Enum.reverse() |> Enum.uniq()}
-      {:error, _reason} = error -> error
     end
   end
 

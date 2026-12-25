@@ -445,17 +445,29 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
       end
 
       defp flow_maybe_cancel_children_on_parent_closed(state, parent, now_ms) do
-        case flow_child_groups(parent) do
-          groups when map_size(groups) == 0 ->
+        groups = flow_child_groups(parent)
+
+        cond do
+          map_size(groups) == 0 ->
             :ok
 
-          groups ->
-            if Ferricstore.Flow.LMDB.terminal_state?(Map.get(parent, :state)) or
-                 flow_has_resolved_cancel_child_group?(groups) do
-              flow_cancel_children_on_parent_closed(state, parent, now_ms, groups)
-            else
-              :ok
-            end
+          Ferricstore.Flow.LMDB.terminal_state?(Map.get(parent, :state)) ->
+            flow_cancel_children_of_groups(state, parent, now_ms, fn _group -> true end)
+
+          not flow_has_resolved_cancel_child_group?(groups) ->
+            :ok
+
+          # The parent goes on. A group whose wait is over gives up its other
+          # children; a group still waited for, and one nobody waits for, keep
+          # theirs. Releases before feature level 13 cancelled the children of
+          # every group here.
+          feature_level_13?(state) ->
+            flow_cancel_children_of_groups(state, parent, now_ms, fn {_group_id, group} ->
+              not is_nil(Map.get(group, "resolved")) and Map.get(group, "wait") != "none"
+            end)
+
+          true ->
+            flow_cancel_children_of_groups(state, parent, now_ms, fn _group -> true end)
         end
       end
 
@@ -465,10 +477,15 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
         end)
       end
 
-      defp flow_cancel_children_on_parent_closed(state, parent, now_ms, groups) do
+      # Cancels the running children of the groups `cancels?` picks, where the
+      # group asks for it.
+      defp flow_cancel_children_of_groups(state, parent, now_ms, cancels?) do
+        groups = flow_child_groups(parent)
+
         {updated_groups, child_refs} =
-          Enum.reduce(groups, {groups, []}, fn {group_id, group}, {groups_acc, child_acc} ->
-            if flow_group_should_cancel_children?(group) do
+          Enum.reduce(groups, {groups, []}, fn {group_id, group} = entry,
+                                               {groups_acc, child_acc} ->
+            if cancels?.(entry) and flow_group_should_cancel_children?(group) do
               running_refs = flow_group_running_child_refs(group, Map.get(parent, :partition_key))
               running_ids = Enum.map(running_refs, fn {child_id, _partition_key} -> child_id end)
               updated_group = flow_group_mark_children_cancelled(group, running_ids)

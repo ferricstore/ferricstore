@@ -121,7 +121,12 @@ defmodule Ferricstore.Cluster.FeatureLevel do
   #     and do not use when the free pool is short, and a spend lowers what
   #     other shards asked back to what is left
   #     (`Ferricstore.Flow.Governance.CreditLease`). Older releases refuse
-  #     the lease, and refuse the spend as a corrupt record.
+  #     the lease, and refuse the spend as a corrupt record. A signal's
+  #     IF_STATE holds without TRANSITION_TO, too, where older releases ignore
+  #     it. A parent that spawns children nobody waits for is due in its new
+  #     state, and progress in one group of children no longer cancels the
+  #     children of another; older releases leave the parent without a due
+  #     time and cancel them.
   @supported 13
   @prefix ServerCatalog.root_prefix() <> "feature-level:"
   @marker "1"

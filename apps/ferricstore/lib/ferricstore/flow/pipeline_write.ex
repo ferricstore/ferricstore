@@ -1,6 +1,7 @@
 defmodule Ferricstore.Flow.PipelineWrite do
   @moduledoc false
 
+  alias Ferricstore.Flow.{ClaimWake, Signal}
   alias Ferricstore.Store.Router
 
   def batch_independent(ctx, ops, callbacks) do
@@ -59,8 +60,8 @@ defmodule Ferricstore.Flow.PipelineWrite do
 
   defp take_run(rest, _kind, acc), do: {acc, rest}
 
-  defp run_results(:state, run, ctx, callbacks) do
-    state_run_results(ctx, run, callbacks)
+  defp run_results(:state, run, ctx, _callbacks) do
+    ctx |> state_run_results(run) |> ClaimWake.after_commands(ctx, run)
   end
 
   defp run_results(:terminal, run, ctx, callbacks) do
@@ -71,78 +72,39 @@ defmodule Ferricstore.Flow.PipelineWrite do
         &Router.flow_terminal_command_batch_independent/2
       )
 
-    terminal_batch.(ctx, run)
+    ctx |> terminal_batch.(run) |> ClaimWake.after_commands(ctx, run)
   end
 
-  defp state_run_results(ctx, keyed_commands, callbacks) do
-    case create_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        ctx
-        |> Router.flow_create_pipeline_batch(attrs_list)
-        |> callbacks.notify.(attrs_list, :state)
-
-      :generic ->
-        start_and_claim_run_results(ctx, keyed_commands, callbacks)
+  # A run of one kind of command goes to its shards in one piece.
+  defp state_run_results(ctx, commands) do
+    with :generic <-
+           write_run(create_attrs_from_commands(commands), fn attrs_list ->
+             Router.flow_create_pipeline_batch(ctx, attrs_list)
+           end),
+         :generic <-
+           write_run(start_and_claim_attrs_from_commands(commands), fn attrs_list ->
+             Router.flow_start_and_claim_pipeline_batch(ctx, attrs_list)
+           end),
+         :generic <-
+           write_run(named_value_put_attrs_from_commands(commands), fn attrs_list ->
+             Router.flow_named_value_put_pipeline_batch(ctx, attrs_list)
+           end),
+         :generic <-
+           write_run(signal_attrs_from_commands(commands), &Signal.write_many(ctx, &1)),
+         :generic <-
+           write_run(step_continue_attrs_from_commands(commands), fn attrs_list ->
+             Router.flow_step_continue_batch(ctx, attrs_list)
+           end),
+         :generic <-
+           write_run(transition_attrs_from_commands(commands), fn attrs_list ->
+             Router.flow_transition_batch(ctx, attrs_list)
+           end) do
+      Router.flow_command_batch(ctx, commands)
     end
   end
 
-  defp start_and_claim_run_results(ctx, keyed_commands, callbacks) do
-    case start_and_claim_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        ctx
-        |> Router.flow_start_and_claim_pipeline_batch(attrs_list)
-        |> callbacks.notify.(attrs_list, :state)
-
-      :generic ->
-        named_value_put_run_results(ctx, keyed_commands, callbacks)
-    end
-  end
-
-  defp named_value_put_run_results(ctx, keyed_commands, callbacks) do
-    case named_value_put_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        Router.flow_named_value_put_pipeline_batch(ctx, attrs_list)
-
-      :generic ->
-        signal_run_results(ctx, keyed_commands, callbacks)
-    end
-  end
-
-  defp signal_run_results(ctx, keyed_commands, callbacks) do
-    case signal_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        ctx
-        |> Router.flow_signal_batch(attrs_list)
-        |> callbacks.notify.(attrs_list, :state)
-
-      :generic ->
-        step_continue_run_results(ctx, keyed_commands, callbacks)
-    end
-  end
-
-  defp step_continue_run_results(ctx, keyed_commands, callbacks) do
-    case step_continue_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        ctx
-        |> Router.flow_step_continue_batch(attrs_list)
-        |> callbacks.notify.(attrs_list, :to_state)
-
-      :generic ->
-        transition_run_results(ctx, keyed_commands, callbacks)
-    end
-  end
-
-  defp transition_run_results(ctx, keyed_commands, callbacks) do
-    case transition_attrs_from_commands(keyed_commands) do
-      {:ok, attrs_list} ->
-        ctx
-        |> Router.flow_transition_batch(attrs_list)
-        |> callbacks.notify.(attrs_list, :to_state)
-
-      :generic ->
-        Router.flow_command_batch(ctx, keyed_commands)
-    end
-  end
+  defp write_run({:ok, attrs_list}, write), do: write.(attrs_list)
+  defp write_run(:generic, _write), do: :generic
 
   defp create_attrs([], acc, _seen), do: {:ok, Enum.reverse(acc)}
 

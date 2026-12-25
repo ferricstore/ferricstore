@@ -100,6 +100,11 @@ ACL SAVE
 ACL LOAD
 ```
 
+A change of a user's rights reaches that user's open connections at once: the
+server answers the commands they run now, tells them (`AUTH_INVALIDATED`) and
+closes them, and the clients sign in again. `ACL LOAD` replaces all users, so it
+closes every connection, its own too.
+
 ACL state is auto-loaded from `data_dir/acl.conf` on startup if the file exists. The file is written atomically (tmp + fsync + rename) with 0600 permissions.
 
 ## Password Hashing

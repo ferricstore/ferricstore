@@ -165,6 +165,10 @@ defmodule Ferricstore.Commands.NativeAstParser do
     policy_get: [
       {"STATE", :state, :binary}
     ],
+    get: [
+      {"PARTITION", :partition_key, :partition},
+      {"VALUE_MAX_BYTES", :value_max_bytes, :non_negative}
+    ],
     claim_due: [
       {"WORKER", :worker, :binary},
       {"STATE", :state, :binary},
@@ -179,7 +183,8 @@ defmodule Ferricstore.Commands.NativeAstParser do
       {"RECLAIM_RATIO", :reclaim_ratio, :non_negative},
       {"FORK_GROUP", :fork_group, :binary},
       {"ARM", :fork_arm, :binary},
-      {"FORK_ARM", :fork_arm, :binary}
+      {"FORK_ARM", :fork_arm, :binary},
+      {"VALUE_MAX_BYTES", :value_max_bytes, :non_negative}
     ],
     terminal: [
       {"FENCING", :fencing_token, :non_negative},
@@ -713,7 +718,7 @@ defmodule Ferricstore.Commands.NativeAstParser do
     do: parse_flow_spawn_children(args)
 
   defp make_ast("FLOW.GET", :flow_get, [id | opts]),
-    do: {:flow_get, id, parse_flow_read_options(opts, spec(:partition))}
+    do: {:flow_get, id, parse_flow_read_options(opts, spec(:get))}
 
   defp make_ast("FLOW.POLICY.SET", :flow_policy_set, [type | opts]),
     do: {:flow_policy_set, type, parse_flow_policy_set_options(opts)}

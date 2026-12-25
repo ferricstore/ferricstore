@@ -1642,6 +1642,11 @@ defmodule Ferricstore.Raft.StateMachine.Sections.DataMutations do
           do_get(state, Ferricstore.Cluster.FeatureLevel.key(12)) ==
             Ferricstore.Cluster.FeatureLevel.marker()
 
+      defp feature_level_13?(state),
+        do:
+          do_get(state, Ferricstore.Cluster.FeatureLevel.key(13)) ==
+            Ferricstore.Cluster.FeatureLevel.marker()
+
       # From feature level 11 an entry whose one command takes its members from
       # stored data applies with the bulk bounds (`ApplyContext.bulk/1`); the
       # state it returns keeps the replicated context.
