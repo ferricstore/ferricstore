@@ -546,9 +546,11 @@ defmodule FerricstoreServer.Native.LaneBarrierReviewTest do
 
   test "the barrier timeout is fixed when the connection starts" do
     Application.put_env(:ferricstore, :native_lane_barrier_timeout_ms, 300)
-    existing = connection_pids()
     socket = connect()
-    wait_for_new_connection(existing)
+    # An answer shows that the connection has read its settings. It registers a
+    # moment before that.
+    send_frames(socket, [command(1, 159, "PING", [])])
+    assert response(socket) == {1, 159, 0}
     # Later env changes apply to new connections, not this one.
     Application.put_env(:ferricstore, :native_lane_barrier_timeout_ms, 60_000)
 
