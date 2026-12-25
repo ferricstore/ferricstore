@@ -429,6 +429,42 @@ defmodule FerricstoreServer.Native.BlockingTest do
     assert_receive {:DOWN, ^monitor_ref, :process, ^worker, :normal}, 500
   end
 
+  test "XREAD from $ returns the entry that arrives while it waits" do
+    ctx = FerricStore.Instance.get(:default)
+    filled = "native:blocking:stream-new:#{System.unique_integer([:positive])}"
+    missing = filled <> ":missing"
+    assert {:ok, _old_id} = FerricStore.xadd(filled, ["field", "old"])
+    on_exit(fn -> Enum.each([filled, missing], &FerricStore.del/1) end)
+
+    for key <- [filled, missing] do
+      assert {:ok, prepared} =
+               Session.prepare_command(%{
+                 "command" => "XREAD",
+                 "args" => ["BLOCK", "2000", "STREAMS", filled, missing, "$", "$"]
+               })
+
+      state = %{
+        instance_ctx: ctx,
+        acl_cache: :full_access,
+        require_auth: false,
+        authenticated: true
+      }
+
+      meta = %{request_id: make_ref()}
+      assert {:ok, worker, monitor_ref} = Blocking.start_prepared(prepared, state, meta)
+
+      assert wait_until(fn ->
+               Ferricstore.Commands.Stream.stream_waiter_count(key, ctx) == 1
+             end) == :ok
+
+      assert {:ok, new_id} = FerricStore.xadd(key, ["field", "new"])
+
+      assert_receive {:native_blocking_response, ^meta, ^worker, :ok, result}, 1_000
+      assert [[^key, [[^new_id, "field", "new"]]]] = result
+      assert_receive {:DOWN, ^monitor_ref, :process, ^worker, :normal}, 500
+    end
+  end
+
   test "XREAD wakes with WRONGTYPE when SET replaces its stream" do
     key = "native:blocking:stream-overwrite:#{System.unique_integer([:positive])}"
     ctx = FerricStore.Instance.get(:default)

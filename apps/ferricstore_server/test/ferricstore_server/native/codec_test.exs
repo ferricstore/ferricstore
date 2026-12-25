@@ -154,6 +154,26 @@ defmodule FerricstoreServer.Native.CodecTest do
     assert value["retry_after_ms"] == 100
   end
 
+  test "a structured refusal has each key once and keeps its own code" do
+    refusal = %{code: "GOVERNANCE_LIMIT_EXCEEDED", message: "no places", free: 0}
+
+    for value <- [refusal, Map.new(refusal, fn {key, value} -> {Atom.to_string(key), value} end)] do
+      <<_header::binary-size(24), 1::unsigned-16, value_body::binary>> =
+        Codec.encode_response(0x0202, 2, 99, :error, value)
+
+      assert [_only] = :binary.matches(value_body, "code")
+
+      assert {:ok,
+              %{
+                "code" => "GOVERNANCE_LIMIT_EXCEEDED",
+                "message" => "no places",
+                "free" => 0,
+                "retryable" => false,
+                "safe_to_retry" => false
+              }} = Codec.decode_body(value_body)
+    end
+  end
+
   test "chunked compressed responses mark compression only on the final logical chunk" do
     frames =
       Codec.encode_response_frames(0x0101, 2, 99, :ok, String.duplicate("x", 256),

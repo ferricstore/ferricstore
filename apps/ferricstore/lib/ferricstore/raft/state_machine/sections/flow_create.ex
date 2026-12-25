@@ -86,6 +86,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowCreate do
                      flow_create_many_prepare(state, child_attrs, :spawn),
                    {:ok, next_parent} <-
                      flow_prepare_spawn_parent(
+                       state,
                        parent,
                        flow_put_child_group_request_hash(state, attrs, child_attrs),
                        child_attrs,
@@ -101,7 +102,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowCreate do
                        now_ms
                      ),
                    :ok <- flow_create_many_apply(state, child_plans) do
-                :ok
+                flow_after_spawn_ended_parent(state, next_parent, attrs, now_ms)
               end
           end
         end
@@ -138,6 +139,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowCreate do
                    {:ok, child_apply_groups} <- flow_cross_create_many_prepare(state, child_attrs),
                    {:ok, next_parent} <-
                      flow_prepare_spawn_parent(
+                       state,
                        parent,
                        flow_put_child_group_request_hash(state, attrs, child_attrs),
                        child_attrs,
@@ -449,18 +451,18 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowCreate do
         end)
       end
 
-      defp flow_prepare_spawn_parent(parent, attrs, child_attrs, now_ms) do
+      defp flow_prepare_spawn_parent(state, parent, attrs, child_attrs, now_ms) do
         group = flow_new_child_group(attrs, child_attrs)
         groups = Map.put(flow_child_groups(parent), Map.fetch!(attrs, :group_id), group)
-        state = flow_spawn_parent_state(parent, attrs)
+        parent_state = flow_spawn_parent_state(parent, attrs)
 
         next =
           parent
           |> Map.merge(%{
-            state: state,
+            state: parent_state,
             version: Map.fetch!(parent, :version) + 1,
             updated_at_ms: now_ms,
-            next_run_at_ms: nil,
+            next_run_at_ms: flow_spawn_parent_run_at(state, attrs, parent_state, now_ms),
             ttl_ms: nil,
             lease_owner: nil,
             lease_token: nil,
@@ -480,6 +482,37 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowCreate do
            do: wait_state
 
       defp flow_spawn_parent_state(parent, _attrs), do: Map.fetch!(parent, :state)
+
+      # A parent that waits for nobody goes on in its success state at once, as one
+      # whose children finished does. Releases before feature level 13 left it
+      # without a due time, where no worker could claim it.
+      defp flow_spawn_parent_run_at(state, %{wait: :none}, parent_state, now_ms) do
+        if feature_level_13?(state) and
+             not Ferricstore.Flow.LMDB.terminal_state?(parent_state),
+           do: now_ms
+      end
+
+      defp flow_spawn_parent_run_at(_state, _attrs, _parent_state, _now_ms), do: nil
+
+      # A spawn that ends its own parent ends it as any other command does: the
+      # children of its earlier groups are cancelled and its own parent counts it.
+      # Only the children this spawn made live on; cancelling them at once would
+      # make the spawn do nothing.
+      defp flow_after_spawn_ended_parent(state, parent, attrs, now_ms) do
+        if Ferricstore.Flow.LMDB.terminal_state?(Map.get(parent, :state)) and
+             feature_level_13?(state) do
+          group_id = Map.fetch!(attrs, :group_id)
+
+          with :ok <-
+                 flow_cancel_children_of_groups(state, parent, now_ms, fn {id, _group} ->
+                   id != group_id
+                 end) do
+            flow_maybe_apply_resolved_parent_terminal(state, parent, now_ms)
+          end
+        else
+          :ok
+        end
+      end
 
       defp flow_new_child_group(attrs, child_attrs) do
         children =

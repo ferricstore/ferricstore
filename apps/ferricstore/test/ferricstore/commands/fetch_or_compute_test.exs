@@ -147,6 +147,19 @@ defmodule Ferricstore.Commands.FetchOrComputeTest do
     end
 
     @tag :fetch_or_compute_lifecycle
+    test "the command says in words that nobody computed the value in time" do
+      key = ukey("command_timeout")
+      store = FerricStore.Instance.get(:default)
+
+      # The other caller keeps the lease and never answers.
+      assert ["compute", "", _token] =
+               Ferricstore.Commands.Native.handle("FETCH_OR_COMPUTE", [key, "100"], store)
+
+      assert {:error, "ERR compute failed: the value was not computed in time; try again"} =
+               Ferricstore.Commands.Native.handle("FETCH_OR_COMPUTE", [key, "100"], store)
+    end
+
+    @tag :fetch_or_compute_lifecycle
     test "propagates a replicated failure to waiters on another coordinator" do
       key = ukey("remote_failure")
       ctx = FerricStore.Instance.get(:default)

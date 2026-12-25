@@ -549,12 +549,36 @@ defmodule Ferricstore.Stats.HotnessTest do
       assert Enum.at(result, idx + 1) == "2"
     end
 
-    test "WINDOW argument is accepted without error" do
-      store = MockStore.make()
-      result = Dispatcher.dispatch("FERRICSTORE.HOTNESS", ["WINDOW", "30"], store)
+    test "WINDOW counts the reads of the last seconds" do
+      Stats.record_cold_read("before:1")
+      Stats.record_hot_read("before:2")
+      send(Stats, :sample_hotness)
+      Process.sleep(1_100)
+      Stats.record_cold_read("during:1")
 
-      assert is_list(result)
-      assert "hot_reads" in result
+      hotness = fn args ->
+        "FERRICSTORE.HOTNESS"
+        |> Dispatcher.dispatch(args, MockStore.make())
+        |> Enum.chunk_every(2)
+        |> Enum.map(&List.to_tuple/1)
+      end
+
+      window = hotness.(["WINDOW", "1"])
+      assert {"window_seconds", "1"} in window
+      assert {"hot_reads", "0"} in window
+      assert {"cold_reads", "1"} in window
+      assert {"cold_reads_per_second", "1.00"} in window
+      assert for({"prefix", prefix} <- window, do: prefix) == ["during"]
+
+      # Without WINDOW, and for one longer than the counters go back, all of them.
+      for args <- [[], ["WINDOW", "3000"]] do
+        all = hotness.(args)
+        assert {"hot_reads", "1"} in all
+        assert {"cold_reads", "2"} in all
+        assert Enum.sort(for({"prefix", prefix} <- all, do: prefix)) == ["before", "during"]
+      end
+
+      refute List.keymember?(hotness.([]), "window_seconds", 0)
     end
 
     test "TOP and WINDOW together" do

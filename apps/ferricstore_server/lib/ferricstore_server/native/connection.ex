@@ -37,6 +37,16 @@ defmodule FerricstoreServer.Native.Connection do
   }
 
   @op_goaway 0x000A
+  @acl_reply_wait_ms 250
+  @lane_messages [
+    :native_lane_response,
+    :native_lane_response_budgeted,
+    :native_lane_responses,
+    :native_lane_responses_budgeted,
+    :native_lane_outbound_overflow,
+    :native_lane_done,
+    :native_lane_done_many
+  ]
   @op_command_exec 0x0100
   @control_lane 0
   @flag_trace 0x01
@@ -581,11 +591,38 @@ defmodule FerricstoreServer.Native.Connection do
 
   defp handle_acl_invalidation(state, username) do
     if Responses.acl_invalidation_affects_session?(state, username) do
+      deadline = System.monotonic_time(:millisecond) + @acl_reply_wait_ms
+      state = send_running_replies(state, MapSet.new(Map.keys(state.lane_inflight)), deadline)
       refreshed_state = notify_acl_invalidated(state, username)
       cleanup_connection(refreshed_state)
       state.transport.close(state.socket)
     else
       loop(state)
+    end
+  end
+
+  # A session that changes its own rights (ACL SETUSER, ACL LOAD) is told so
+  # while the command still runs. Without its reply the client cannot know
+  # whether the change was made. Each lane gets to answer what it runs now;
+  # what waits behind that is dropped with the connection.
+  defp send_running_replies(state, lanes, deadline) do
+    wait_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    if MapSet.size(lanes) == 0 do
+      state
+    else
+      receive do
+        message when is_tuple(message) and elem(message, 0) in @lane_messages ->
+          case handle_lane_message(state, message) do
+            {:handled, state} ->
+              send_running_replies(state, MapSet.delete(lanes, elem(message, 1)), deadline)
+
+            _overflow ->
+              state
+          end
+      after
+        wait_ms -> state
+      end
     end
   end
 

@@ -50,6 +50,8 @@ defmodule Ferricstore.Stats do
 
   use GenServer
 
+  alias Ferricstore.Stats.HotnessWindow
+
   @counter_connections 1
   @counter_commands 2
   @counter_hot_reads 3
@@ -609,18 +611,53 @@ defmodule Ferricstore.Stats do
   """
   @spec hotness_top(pos_integer()) :: [hotness_entry()]
   def hotness_top(n \\ 10) do
-    try do
-      :ets.tab2list(@hotness_table)
-      |> Enum.map(fn {prefix, hot, cold} ->
-        total = hot + cold
-        pct = if total == 0, do: 0.0, else: Float.round(cold / total * 100.0, 2)
-        {prefix, hot, cold, pct}
-      end)
-      |> Enum.sort_by(fn {_prefix, _hot, cold, _pct} -> cold end, :desc)
-      |> Enum.take(n)
-    rescue
-      ArgumentError -> []
-    end
+    top_entries(:ets.tab2list(@hotness_table), n)
+  rescue
+    ArgumentError -> []
+  end
+
+  @doc """
+  Returns the reads of about the last `seconds`: in all, and of the top `n`
+  prefixes as `hotness_top/1` does.
+
+  `seconds` in the answer is the time the counts really span. It is up to ten
+  seconds more than asked for (a minute more for windows over two minutes), and
+  less when the counters started later or for a window over an hour.
+
+  ## Examples
+
+      iex> Ferricstore.Stats.hotness_window(60, 5)
+      %{seconds: 64, hot_reads: 1200, cold_reads: 45, top: [{"user", 1000, 40, 3.85}]}
+  """
+  @spec hotness_window(pos_integer(), pos_integer()) :: %{
+          seconds: non_neg_integer(),
+          hot_reads: non_neg_integer(),
+          cold_reads: non_neg_integer(),
+          top: [hotness_entry()]
+        }
+  def hotness_window(seconds, n \\ 10) when is_integer(seconds) and seconds > 0 do
+    {span_ms, {hot, cold, prefixes}} =
+      GenServer.call(__MODULE__, {:hotness_window, seconds * 1_000})
+
+    entries = for {prefix, {hot, cold}} <- prefixes, do: {prefix, hot, cold}
+
+    %{
+      seconds: div(span_ms, 1_000),
+      hot_reads: hot,
+      cold_reads: cold,
+      top: top_entries(entries, n)
+    }
+  end
+
+  defp top_entries(entries, n) do
+    entries
+    |> Enum.map(fn {prefix, hot, cold} ->
+      total = hot + cold
+      pct = if total == 0, do: 0.0, else: Float.round(cold / total * 100.0, 2)
+      {prefix, hot, cold, pct}
+    end)
+    |> Enum.sort_by(fn {_prefix, _hot, cold, _pct} -> cold end, :desc)
+    |> Enum.take(n)
   end
 
   @doc "Returns the observed counters for one prefix, or nil when it is not tracked."
@@ -637,7 +674,7 @@ defmodule Ferricstore.Stats do
   @doc """
   Resets all hotness counters (both global and per-prefix).
 
-  Useful for tests and for the `FERRICSTORE.HOTNESS RESET` subcommand.
+  `CONFIG RESETSTAT` does this too, with all other counters (`reset/0`).
   """
   @spec reset_hotness() :: :ok
   def reset_hotness do
@@ -770,8 +807,18 @@ defmodule Ferricstore.Stats do
         :ets.delete_all_objects(@hotness_meta_table)
     end
 
-    {:ok, %{hotness_slots: 0}}
+    sample_hotness_later()
+    {:ok, %{hotness_slots: 0, hotness_window: HotnessWindow.new(start_time)}}
   end
+
+  @impl true
+  def handle_info(:sample_hotness, state) do
+    sample_hotness_later()
+    now_ms = System.monotonic_time(:millisecond)
+    {:noreply, update_in(state.hotness_window, &HotnessWindow.sample(&1, now_ms, hotness()))}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
   def handle_call({:resolve_hotness_prefix, prefix}, _from, state) do
@@ -798,12 +845,31 @@ defmodule Ferricstore.Stats do
   def handle_call(:reset_hotness_table, _from, state) do
     :ets.delete_all_objects(@hotness_table)
     :ets.delete_all_objects(@hotness_meta_table)
-    {:reply, :ok, %{state | hotness_slots: 0}}
+    window = HotnessWindow.new(System.monotonic_time(:millisecond))
+    {:reply, :ok, %{state | hotness_slots: 0, hotness_window: window}}
+  end
+
+  @impl true
+  def handle_call({:hotness_window, window_ms}, _from, state) do
+    now_ms = System.monotonic_time(:millisecond)
+    {:reply, HotnessWindow.last(state.hotness_window, now_ms, window_ms, hotness()), state}
   end
 
   # ---------------------------------------------------------------------------
   # Private
   # ---------------------------------------------------------------------------
+
+  defp sample_hotness_later,
+    do: Process.send_after(self(), :sample_hotness, HotnessWindow.interval_ms())
+
+  defp hotness do
+    prefixes =
+      for {prefix, hot, cold} <- :ets.tab2list(@hotness_table),
+          into: %{},
+          do: {prefix, {hot, cold}}
+
+    {total_hot_reads(), total_cold_reads(), prefixes}
+  end
 
   defp counter_get(index) do
     :counters.get(FerricStore.Instance.get(:default).stats_counter, index)

@@ -20,6 +20,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CrossShardPending do
       alias Ferricstore.Flow.HistoryProjector
       alias Ferricstore.Flow.Locator
       alias Ferricstore.Flow.NativeOrderedIndex, as: NativeFlowIndex
+      alias Ferricstore.Flow.SignalDigest
       alias Ferricstore.Flow.Keys, as: FlowKeys
       alias Ferricstore.Flow.RetryPolicy
       alias Ferricstore.HLC
@@ -926,7 +927,8 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CrossShardPending do
         now_ms = flow_attrs_now_ms(attrs)
         partition_key = Map.get(attrs, :partition_key)
 
-        with :ok <- flow_signal_transition_allowed?(record, attrs),
+        with :ok <- flow_signal_condition_met?(state, record, attrs),
+             :ok <- flow_signal_transition_allowed?(record, attrs),
              {:ok, next} <- flow_signal_next_record(record, attrs, now_ms),
              next = flow_stamp_state_enter_seq_on_change(state, record, next),
              next = flow_refresh_indexed_attributes(state, next),
@@ -991,6 +993,17 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CrossShardPending do
         end
       end
 
+      # Older releases read IF_STATE only for a signal that moves the Flow.
+      defp flow_signal_condition_met?(state, record, attrs) do
+        if_state = Map.get(attrs, :if_state)
+
+        if is_nil(if_state) or Map.get(attrs, :transition_to) != nil or
+             flow_signal_if_state_match?(if_state, Map.get(record, :state)) or
+             not feature_level_13?(state),
+           do: :ok,
+           else: {:error, "ERR flow state mismatch"}
+      end
+
       defp flow_signal_transition_allowed?(record, attrs) do
         case Map.get(attrs, :transition_to) do
           nil ->
@@ -1034,7 +1047,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CrossShardPending do
                 {:ok, :new}
 
               [stored] ->
-                if stored in flow_signal_stored_digests(attrs),
+                if SignalDigest.same?(stored, attrs),
                   do: {:ok, :applied},
                   else: {:error, "ERR flow signal idempotency conflict"}
             end
@@ -1066,41 +1079,12 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CrossShardPending do
         end
       end
 
-      @flow_signal_digest_fields [
-        :signal,
-        :if_state,
-        :transition_to,
-        :run_at_ms,
-        :values,
-        :value_refs,
-        :drop_values,
-        :override_values
-      ]
-
       # The digest is stored and compared on every replica, so from level 5 it
-      # does not depend on the OTP release (Ferricstore.CanonicalTerm); "c1:"
-      # tells it from the term_to_binary digests stored before, which a retry
-      # still matches.
+      # does not depend on the OTP release.
       defp flow_signal_digest(state, attrs) do
         if feature_level_5?(state),
-          do: flow_signal_canonical_digest(attrs),
-          else: flow_signal_legacy_digest(attrs)
-      end
-
-      defp flow_signal_stored_digests(attrs),
-        do: [flow_signal_canonical_digest(attrs), flow_signal_legacy_digest(attrs)]
-
-      defp flow_signal_canonical_digest(attrs) do
-        fields = Map.new(@flow_signal_digest_fields, &{&1, Map.get(attrs, &1)})
-        "c1:" <> Base.encode16(Ferricstore.CanonicalTerm.digest(fields), case: :lower)
-      end
-
-      defp flow_signal_legacy_digest(attrs) do
-        attrs
-        |> Map.take(@flow_signal_digest_fields)
-        |> :erlang.term_to_binary()
-        |> then(&:crypto.hash(:sha256, &1))
-        |> Base.encode16(case: :lower)
+          do: SignalDigest.canonical(attrs),
+          else: SignalDigest.legacy(attrs)
       end
 
       defp flow_create_apply_new_record(state, attrs, state_key) do

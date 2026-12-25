@@ -20,10 +20,13 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     ClaimWaiters,
     Fork,
     Internal,
+    NamedValueReturn,
     PayloadReturn,
     StorageScope
   }
 
+  alias Ferricstore.Flow.Governance.ClaimCredit
+  alias Ferricstore.Flow.Governance.ClaimReservations
   alias Ferricstore.Flow.Telemetry, as: FlowTelemetry
   alias Ferricstore.Store.Router
 
@@ -39,6 +42,9 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                                         :flow_claim_due_cold_schedule_horizon_ms,
                                         24 * 60 * 60 * 1_000
                                       )
+  # How often a waiting claim looks for leases that began after its wait did, and
+  # for a Flow whose wake-up it missed.
+  @wait_recheck_ms Application.compile_env(:ferricstore, :flow_claim_due_wait_recheck_ms, 2_000)
 
   def claim_due(ctx, type, opts) when is_binary(type) and is_list(opts) do
     started = flow_start_time()
@@ -108,7 +114,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
          :ok <- validate_deadline(now, lease_ms, :lease_ms),
          {:ok, return_mode} <- optional_claim_return(opts),
          {:ok, payload_return} <- PayloadReturn.options(opts, return_mode == :records),
-         {:ok, named_values} <- named_value_return_opts(opts),
+         {:ok, named_values} <- NamedValueReturn.options(opts),
          {:ok, reclaim_expired?} <- optional_boolean(opts, :reclaim_expired, true),
          {:ok, reclaim_ratio} <- optional_reclaim_ratio(opts),
          {:ok, governance_limit} <-
@@ -200,6 +206,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                     type,
                     wait_opts_with_horizon(scoped_wait_opts, deadline)
                   )
+
+                  schedule_next_lease_end(ctx, type, scoped_wait_opts)
 
                   wait_loop(
                     ctx,
@@ -311,6 +319,54 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
 
   def schedule_next_due(_ctx, _type, _opts), do: :ok
 
+  # A claim that takes over running Flows is also woken when the next lease
+  # ends. Every waiting claim does this for itself, so that claiming a Flow, the
+  # hot path, schedules nothing.
+  defp schedule_next_lease_end(ctx, type, opts) do
+    with {:ok, state_filter} <- optional_claim_states(opts),
+         true <- claims_running?(state_filter, opts),
+         {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
+         {:ok, priority} <- optional_priority_or_nil(opts) do
+      Ferricstore.Flow.ClaimWaiterScheduler.schedule_next_lease_end(
+        ctx,
+        type,
+        state_filter,
+        priority,
+        partition_keys || partition_key
+      )
+    else
+      _no_lease_to_wait_for -> :ok
+    end
+  end
+
+  defp recheck(ctx, type, opts) do
+    with {:ok, state_filter} <- optional_claim_states(opts),
+         {:ok, partition_key, partition_keys} <- optional_claim_partitions(opts),
+         {:ok, priority} <- optional_priority_or_nil(opts) do
+      Ferricstore.Flow.ClaimWaiterScheduler.recheck(
+        ctx,
+        type,
+        state_filter,
+        priority,
+        partition_keys || partition_key,
+        claims_running?(state_filter, opts)
+      )
+    else
+      _invalid -> :ok
+    end
+  end
+
+  defp claims_running?("running", _opts), do: true
+
+  defp claims_running?(_state_filter, opts) do
+    with {:ok, reclaim_expired?} <- optional_boolean(opts, :reclaim_expired, true),
+         {:ok, reclaim_ratio} <- optional_reclaim_ratio(opts) do
+      reclaim_expired? and reclaim_ratio > 0
+    else
+      _invalid -> false
+    end
+  end
+
   defp validate_wait_footprint(state, partition_filter) when is_list(partition_filter) do
     case StorageScope.scoped_auto_partition_scope(partition_filter) do
       {:ok, _scope} -> ClaimFilter.validate_footprint(state, :auto)
@@ -399,6 +455,8 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
                   wait_opts_with_horizon(scoped_wait_opts, deadline)
                 )
 
+                schedule_next_lease_end(ctx, type, scoped_wait_opts)
+
                 wait_loop(
                   ctx,
                   type,
@@ -416,11 +474,26 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
             other
         end
     after
-      # The node that wrote a flow wakes waiters on every member
-      # (`Ferricstore.Cluster.Relay`), but a wake-up to a member it was not
-      # connected to is lost: claim once more before answering empty.
-      wait_ms ->
-        result_resolved(ctx, type, opts, expected_metadata, :block)
+      min(wait_ms, @wait_recheck_ms) ->
+        if wait_ms > @wait_recheck_ms do
+          recheck(ctx, type, scoped_wait_opts)
+
+          wait_loop(
+            ctx,
+            type,
+            opts,
+            scoped_wait_opts,
+            expected_metadata,
+            deadline,
+            keys,
+            limit
+          )
+        else
+          # The node that wrote a flow wakes waiters on every member
+          # (`Ferricstore.Cluster.Relay`), but a wake-up to a member it was not
+          # connected to is lost: claim once more before answering empty.
+          result_resolved(ctx, type, opts, expected_metadata, :block)
+        end
     end
   end
 
@@ -492,12 +565,18 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
 
     with {:ok, reclaimed_first} <-
            router_maybe(ctx, %{attrs | state: "running", limit: initial_reclaim_limit}),
+         attrs = ClaimReservations.drop_used(attrs, reclaimed_first),
          remaining_after_reclaim = limit - length(reclaimed_first),
          {:ok, normal} <-
-           router_maybe(ctx, normal_attrs(attrs, normal_state, remaining_after_reclaim)),
+           ctx
+           |> router_maybe(normal_attrs(attrs, normal_state, remaining_after_reclaim))
+           |> keep_claimed(reclaimed_first),
+         attrs = ClaimReservations.drop_used(attrs, normal),
          remaining_after_normal = limit - length(reclaimed_first) - length(normal),
          {:ok, reclaimed_more} <-
-           router_maybe(ctx, %{attrs | state: "running", limit: remaining_after_normal}) do
+           ctx
+           |> router_maybe(%{attrs | state: "running", limit: remaining_after_normal})
+           |> keep_claimed(reclaimed_first ++ normal) do
       {:ok, reclaimed_first ++ normal ++ reclaimed_more}
     end
   end
@@ -505,6 +584,12 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   defp router_result(ctx, attrs, _reclaim_expired?, _ratio) do
     Router.flow_claim_due(ctx, attrs)
   end
+
+  # An error after a first pass claimed Flows must not hide them, unless its
+  # own outcome is unknown.
+  defp keep_claimed({:error, {:timeout, :unknown_outcome}} = unknown, _claimed), do: unknown
+  defp keep_claimed({:error, _reason}, [_ | _]), do: {:ok, []}
+  defp keep_claimed(result, _claimed), do: result
 
   defp router_result_with_governance_limit(ctx, attrs, reclaim_expired?, reclaim_ratio, nil) do
     router_result(ctx, attrs, reclaim_expired?, reclaim_ratio)
@@ -518,9 +603,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
          %{now_ms: now_ms} = governance_limit
        ) do
     case spend_governance_limit(ctx, governance_limit) do
-      {:ok, spent} ->
-        governance_limit = put_spent_reservation_ids(governance_limit, spent)
-
+      {:ok, governance_limit} ->
         governed_attrs =
           attrs
           |> Map.put(:now_ms, now_ms)
@@ -547,21 +630,10 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     end
   end
 
+  defp spend_governance_limit(ctx, %{auto_lease?: true} = governance_limit),
+    do: ClaimCredit.take(ctx, governance_limit)
+
   defp spend_governance_limit(ctx, governance_limit) do
-    case do_spend_governance_limit(ctx, governance_limit) do
-      {:error, _reason} when governance_limit.auto_lease? ->
-        with {:ok, _lease} <- lease_governance_limit(ctx, governance_limit) do
-          do_spend_governance_limit(ctx, governance_limit)
-        end
-
-      result ->
-        result
-    end
-  end
-
-  defp do_spend_governance_limit(ctx, governance_limit) do
-    backend = governance_limit_backend(governance_limit.enforcement)
-
     opts = [
       shard_id: governance_limit.shard_id,
       amount: governance_limit.amount,
@@ -569,24 +641,14 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
       ttl_ms: governance_limit.ttl_ms
     ]
 
-    backend.spend(
-      ctx,
-      governance_limit.scope,
-      maybe_put_limit_configuration(opts, governance_limit)
-    )
-  end
-
-  defp lease_governance_limit(ctx, governance_limit) do
-    opts = [
-      shard_id: governance_limit.shard_id,
-      amount: max(governance_limit.amount, governance_limit.lease_size),
-      limit: governance_limit.limit,
-      ttl_ms: governance_limit.ttl_ms,
-      now_ms: governance_limit.now_ms
-    ]
-
-    opts = maybe_put_limit_configuration(opts, governance_limit)
-    Ferricstore.Flow.Governance.LimitStore.lease(ctx, governance_limit.scope, opts)
+    with {:ok, spent} <-
+           governance_limit_backend(governance_limit.enforcement).spend(
+             ctx,
+             governance_limit.scope,
+             opts
+           ) do
+      {:ok, put_spent_reservation_ids(governance_limit, spent)}
+    end
   end
 
   defp governance_limit_backend(:strict_global),
@@ -818,11 +880,15 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
   defp optional_governance_limit(ctx, type, state, worker, opts, limit, lease_ms, now_ms) do
     scope = Keyword.get(opts, :governance_limit_scope)
     shard_id = Keyword.get(opts, :governance_shard_id)
+    server_clock? = is_nil(now_ms)
     now_ms = now_ms || Ferricstore.CommandTime.now_ms()
 
     cond do
       is_nil(scope) and is_nil(shard_id) ->
-        policy_governance_limit(ctx, type, state, worker, limit, lease_ms, now_ms)
+        with {:ok, %{} = governance_limit} <-
+               policy_governance_limit(ctx, type, state, worker, limit, lease_ms, now_ms) do
+          {:ok, Map.put(governance_limit, :server_clock?, server_clock?)}
+        end
 
       is_binary(scope) and scope != "" and is_integer(shard_id) and shard_id >= 0 and
           shard_id < ctx.shard_count ->
@@ -935,33 +1001,6 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
 
   defp policy_config_version(_generation, _policy), do: nil
 
-  defp maybe_put_limit_configuration(opts, governance_limit) do
-    opts =
-      case Map.get(governance_limit, :config_version) do
-        version when is_integer(version) and version >= 0 ->
-          opts
-          |> Keyword.put(:limit, governance_limit.limit)
-          |> Keyword.put(:config_version, version)
-
-        _missing ->
-          opts
-      end
-
-    case {Keyword.has_key?(opts, :limit), Map.get(governance_limit, :policy_version)} do
-      {false, _version} ->
-        opts
-
-      {true, version} when is_integer(version) and version >= 0 ->
-        Keyword.put(opts, :policy_version, version)
-
-      {true, version} when is_binary(version) and version != "" ->
-        Keyword.put(opts, :policy_version, version)
-
-      {_has_limit, _missing} ->
-        opts
-    end
-  end
-
   defp optional_non_neg_integer(opts, key, default) do
     case Keyword.fetch(opts, key) do
       {:ok, value} when is_integer(value) and value >= 0 -> {:ok, value}
@@ -1011,29 +1050,6 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     case Application.get_env(:ferricstore, :flow_max_claim_limit, @default_max_claim_limit) do
       value when is_integer(value) and value > 0 -> value
       _ -> @default_max_claim_limit
-    end
-  end
-
-  defp named_value_return_opts(opts) do
-    case Keyword.fetch(opts, :values) do
-      :error -> {:ok, nil}
-      {:ok, true} -> {:ok, :all}
-      {:ok, false} -> {:ok, []}
-      {:ok, name} when is_binary(name) and name != "" -> {:ok, [name]}
-      {:ok, names} when is_list(names) -> normalize_named_value_names(names)
-      {:ok, _other} -> {:error, "ERR flow values must be true, false, a name, or a name list"}
-    end
-  end
-
-  defp normalize_named_value_names(names) do
-    names
-    |> Enum.reduce_while({:ok, []}, fn
-      name, {:ok, acc} when is_binary(name) and name != "" -> {:cont, {:ok, [name | acc]}}
-      _bad, {:ok, _acc} -> {:halt, {:error, "ERR flow value name must be a non-empty string"}}
-    end)
-    |> case do
-      {:ok, normalized} -> {:ok, normalized |> Enum.reverse() |> Enum.uniq()}
-      {:error, _reason} = error -> error
     end
   end
 

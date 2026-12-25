@@ -554,15 +554,19 @@ RENAME, COPY, EXPIRE, PERSIST and the STORE forms work on collections past the
 per-command member bound (below it they are refused there); at level 12
 EXPIRE on a collection, PERSIST and EXPIRE with a flag change the TTL in one
 compound entry (below it they run as one-command transactions, 20-40 ms
-each on macOS). After the first
+each on macOS); at level 13 a running limit gives its free places to
+whichever shard's workers ask for them (below it, places another shard was
+given and does not use are refused until its lease ends), and a parent that
+spawns children nobody waits for goes on in its next state (below it, no
+worker can claim it). After the first
 start of a new cluster, once every node is up, raise it to the level the
 release supports:
 
 ```bash
 bin/ferricstore rpc 'IO.inspect(FerricStore.cluster_feature_level())'
-# {:ok, %{supported: 12, active: 0, shards: [0, 0, 0, 0]}}
+# {:ok, %{supported: 13, active: 0, shards: [0, 0, 0, 0]}}
 
-bin/ferricstore rpc 'IO.inspect(FerricStore.raise_cluster_feature_level(11))'
+bin/ferricstore rpc 'IO.inspect(FerricStore.raise_cluster_feature_level(13))'
 ```
 
 ## Upgrading a Cluster
@@ -717,6 +721,25 @@ shard_0: 2
     two synced appends: on macOS EXPIRE on a hash fell from 20 to 0.3 ms.
     The entry keeps level 11's bounds, 100,000 members and 64 MiB, checked
     before a member's value is read. Older releases refuse the entry.
+  - 13:
+    - A running limit (`limits: %{"running" => ...}` in a Flow policy) moves
+      free places between shards. The shards of a type lease them from one
+      record; below level 13 a shard that asks when the others hold the rest
+      is refused until their leases end, although no Flow runs there.
+    - A signal's IF_STATE holds without TRANSITION_TO: a Flow in another
+      state refuses the signal. A server on its own does this at every level;
+      in a cluster below level 13 the signal is recorded whatever the state.
+    - A parent that spawns children with WAIT none is due in its SUCCESS
+      state, as one whose children finished is. Below level 13 it has no due
+      time, so it moves on only by a transition or a signal.
+    - Children belong to their own group: a group whose wait is over cancels
+      its own remaining children, and those of other groups run on until the
+      parent ends. Below level 13, any progress while one group's wait is
+      over cancels the children of all of them.
+    - A parent that its own spawn ends (WAIT none with a SUCCESS state such
+      as `completed`) counts as finished for its own parent, and cancels the
+      children of its earlier spawns. The children it just made run on, at
+      every level.
 - Raising is safe to repeat, including after a partial failure.
 - Levels never go down. Do not downgrade a node below the active level.
 - Once a level is active, a node whose release does not support it cannot join.

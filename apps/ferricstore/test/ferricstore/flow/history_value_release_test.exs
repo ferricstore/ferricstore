@@ -22,6 +22,14 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
     {:ok, ctx: FerricStore.Instance.get(:default)}
   end
 
+  # The background worker releases the same values within a second of the trim, so
+  # a test that counts what its own release deletes stops it first.
+  defp stop_background_release(%{ctx: ctx}) do
+    worker = HistoryValueRelease.Worker.name(ctx.name)
+    :ok = :sys.suspend(worker)
+    on_exit(fn -> if Process.whereis(worker), do: :sys.resume(worker) end)
+  end
+
   defp unique(prefix), do: "#{prefix}-#{System.unique_integer([:positive, :monotonic])}"
 
   # Twenty cycles of claim and transition, each with a new payload: payload values
@@ -82,7 +90,8 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
     do: FerricStore.flow_history(id, partition_key: @partition, count: 100, values: true)
 
   test "a release deletes the values only trimmed history used, with their cleanup members",
-       %{ctx: ctx} do
+       %{ctx: ctx} = context do
+    stop_background_release(context)
     assert {:ok, %{active: 2}} = FerricStore.raise_cluster_feature_level(2)
     id = unique("release")
     run_cycles(id, "release")
@@ -105,7 +114,8 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
     assert {:ok, %{released: 0}} = HistoryValueRelease.release(ctx, id, @partition)
   end
 
-  test "a release pages through the cleanup members", %{ctx: ctx} do
+  test "a release pages through the cleanup members", %{ctx: ctx} = context do
+    stop_background_release(context)
     assert {:ok, %{active: 2}} = FerricStore.raise_cluster_feature_level(2)
     id = unique("release-pages")
     run_cycles(id, "release-pages")
@@ -130,7 +140,8 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
     assert Enum.all?(retained, fn {_event_id, fields} -> is_binary(fields["payload"]) end)
   end
 
-  test "pruning a finished Flow deletes its release floor", %{ctx: ctx} do
+  test "pruning a finished Flow deletes its release floor", %{ctx: ctx} = context do
+    stop_background_release(context)
     assert {:ok, %{active: 2}} = FerricStore.raise_cluster_feature_level(2)
     id = unique("release-prune")
     run_cycles(id, "release-prune", retention_ttl_ms: 60_000)
@@ -157,8 +168,8 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
     assert {:ok, %{terminal_retention_until_ms: until_ms}} =
              FerricStore.flow_get(id, partition_key: @partition)
 
-    assert {:ok, %{flows: 1}} =
-             FerricStore.flow_retention_cleanup(limit: 10, now_ms: until_ms + 1)
+    # The node's own cleanup may take part: the Flow's times are long past.
+    assert {:ok, _cleaned} = FerricStore.flow_retention_cleanup(limit: 10, now_ms: until_ms + 1)
 
     ShardHelpers.eventually(
       fn -> FerricStore.flow_get(id, partition_key: @partition) == {:ok, nil} end,

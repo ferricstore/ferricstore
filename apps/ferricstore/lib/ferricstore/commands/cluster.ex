@@ -36,6 +36,7 @@ defmodule Ferricstore.Commands.Cluster do
   alias Ferricstore.Cluster.Manager, as: ClusterManager
   alias Ferricstore.Raft.Cluster, as: RaftCluster
   alias Ferricstore.Raft.WARaftStorage.PersistedConfig
+  alias Ferricstore.Stats
   alias Ferricstore.Store.{Router, SlotMap}
 
   @doc """
@@ -329,27 +330,13 @@ defmodule Ferricstore.Commands.Cluster do
   end
 
   # FERRICSTORE.HOTNESS — returns per-prefix hot/cold read statistics.
-  # Accepts optional TOP n and WINDOW seconds arguments.
+  # Accepts optional TOP n and WINDOW seconds arguments. With WINDOW the counts are
+  # those of about the last seconds, and `window_seconds` says how many they span.
   # Response is a flat list of key-value string pairs:
   #   ["hot_reads", "1200", "cold_reads", "45", ..., "prefix", "user", ...]
   def handle("FERRICSTORE.HOTNESS", args, _store) do
-    alias Ferricstore.Stats
-
-    {top_n, _window} = parse_hotness_args(args)
-    entries = Stats.hotness_top(top_n)
-
-    header = [
-      "hot_reads",
-      Integer.to_string(Stats.total_hot_reads()),
-      "cold_reads",
-      Integer.to_string(Stats.total_cold_reads()),
-      "hot_read_pct",
-      format_pct(Stats.hot_read_pct()),
-      "cold_reads_per_second",
-      format_pct(Stats.cold_reads_per_second()),
-      "top_n",
-      Integer.to_string(top_n)
-    ]
+    {top_n, window} = parse_hotness_args(args)
+    {header, entries} = hotness(top_n, window)
 
     prefix_entries =
       Enum.flat_map(entries, fn {prefix, hot, cold, cold_pct} ->
@@ -366,6 +353,44 @@ defmodule Ferricstore.Commands.Cluster do
       end)
 
     header ++ prefix_entries
+  end
+
+  defp hotness(top_n, 0) do
+    header =
+      hotness_header(
+        Stats.total_hot_reads(),
+        Stats.total_cold_reads(),
+        Stats.hot_read_pct(),
+        Stats.cold_reads_per_second(),
+        top_n
+      )
+
+    {header, Stats.hotness_top(top_n)}
+  end
+
+  defp hotness(top_n, window) do
+    %{seconds: seconds, hot_reads: hot, cold_reads: cold, top: top} =
+      Stats.hotness_window(window, top_n)
+
+    reads = hot + cold
+    hot_pct = if reads == 0, do: 0.0, else: hot / reads * 100
+    header = hotness_header(hot, cold, hot_pct, cold / max(seconds, 1), top_n)
+    {header ++ ["window_seconds", Integer.to_string(seconds)], top}
+  end
+
+  defp hotness_header(hot, cold, hot_pct, cold_per_second, top_n) do
+    [
+      "hot_reads",
+      Integer.to_string(hot),
+      "cold_reads",
+      Integer.to_string(cold),
+      "hot_read_pct",
+      format_pct(hot_pct),
+      "cold_reads_per_second",
+      format_pct(cold_per_second),
+      "top_n",
+      Integer.to_string(top_n)
+    ]
   end
 
   defp parse_hotness_args(args) do

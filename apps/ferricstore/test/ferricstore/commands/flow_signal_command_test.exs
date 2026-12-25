@@ -112,4 +112,43 @@ defmodule Ferricstore.Commands.FlowSignalCommandTest do
                MockStore.make()
              )
   end
+
+  test "FLOW.GET and FLOW.CLAIM_DUE leave out the values over VALUE_MAX_BYTES" do
+    id = uid("value-limit")
+    type = uid("value-limit-type")
+
+    assert "OK" =
+             Dispatcher.dispatch(
+               "FLOW.CREATE",
+               [id, "TYPE", type, "STATE", "queued", "RUN_AT", "1000", "NOW", "1000"],
+               MockStore.make()
+             )
+
+    assert "OK" =
+             Dispatcher.dispatch(
+               "FLOW.SIGNAL",
+               [id, "SIGNAL", "s", "VALUE", "small", "ok", "VALUE", "large", "0123456789"] ++
+                 ["NOW", "1100"],
+               MockStore.make()
+             )
+
+    options = ["VALUE", "small", "VALUE", "large", "VALUE_MAX_BYTES", "4"]
+
+    flow = Dispatcher.dispatch("FLOW.GET", [id | options], MockStore.make())
+
+    assert %{"values" => %{"small" => "ok"} = values, "value_omitted" => %{"large" => true}} =
+             flow
+
+    refute is_map_key(values, "large")
+
+    assert [claimed] =
+             Dispatcher.dispatch(
+               "FLOW.CLAIM_DUE",
+               [type, "WORKER", "w", "STATE", "queued", "NOW", "2000"] ++ options,
+               MockStore.make()
+             )
+
+    assert %{"values" => %{"small" => "ok"} = values, "value_sizes" => %{"large" => 10}} = claimed
+    refute is_map_key(values, "large")
+  end
 end

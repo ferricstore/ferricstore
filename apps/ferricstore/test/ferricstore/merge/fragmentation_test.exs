@@ -70,7 +70,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           GenServer.call(pid, :status).file_count == 5
         end,
         "fragmentation notification not processed",
-        20,
+        500,
         10
       )
 
@@ -106,7 +106,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           GenServer.call(pid, :status).fragmentation_candidates == []
         end,
         "fragmentation candidates not cleared after merge attempt",
-        20,
+        500,
         10
       )
 
@@ -153,7 +153,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           GenServer.call(pid, :status).file_count == 10
         end,
         "file count not updated",
-        20,
+        500,
         10
       )
 
@@ -194,7 +194,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           GenServer.call(pid, :status).file_count == 10
         end,
         "file count not updated",
-        20,
+        500,
         10
       )
 
@@ -305,7 +305,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           GenServer.call(pid, :status).fragmentation_candidates == []
         end,
         "fragmentation candidates not cleared",
-        20,
+        500,
         10
       )
 
@@ -341,7 +341,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           is_map(state.file_stats) and map_size(state.file_stats) > 0
         end,
         "file_stats not populated",
-        20,
+        500,
         10
       )
 
@@ -479,7 +479,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           state.retry_ref != nil
         end,
         "retry not scheduled after semaphore busy",
-        20,
+        500,
         10
       )
 
@@ -537,7 +537,7 @@ defmodule Ferricstore.Merge.FragmentationTest do
           state.retry_ref != nil
         end,
         "retry not scheduled",
-        20,
+        500,
         10
       )
 

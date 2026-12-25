@@ -568,6 +568,49 @@ defmodule Ferricstore.FlowGovernanceTest do
     assert {:ok, %{status: :pending}} = FerricStore.flow_approval_get(id)
   end
 
+  test "an approval nobody decided in time reads as expired" do
+    id = unique_flow_id("gov-approval-expiry")
+    scope = unique_flow_id("gov-approval-expiry-scope")
+
+    assert {:ok, %{status: :pending, expires_at_ms: 11_000}} =
+             FerricStore.flow_approval_request(id,
+               flow_id: "flow-expiry",
+               scope: scope,
+               timeout_ms: 10_000,
+               now_ms: 1_000
+             )
+
+    ids = fn opts ->
+      assert {:ok, approvals} = FerricStore.flow_approval_list([scope: scope] ++ opts)
+      Enum.map(approvals, &{&1.id, &1.status})
+    end
+
+    assert {:ok, %{status: :pending, decided_at_ms: nil}} =
+             FerricStore.flow_approval_get(id, now_ms: 10_999)
+
+    assert ids.(now_ms: 10_999) == [{id, :pending}]
+    assert ids.(now_ms: 10_999, status: :expired) == []
+
+    # From its last millisecond on, also on the server's own clock.
+    for opts <- [[now_ms: 11_000], []] do
+      assert {:ok, %{status: :expired, decided_at_ms: 11_000}} =
+               FerricStore.flow_approval_get(id, opts)
+
+      assert ids.(opts) == [{id, :expired}]
+      assert ids.([status: :expired] ++ opts) == [{id, :expired}]
+      assert ids.([status: :pending] ++ opts) == []
+
+      assert {:ok, %{counts: %{pending_approvals: 0, approvals: 1}}} =
+               FerricStore.flow_governance_overview([scope: scope] ++ opts)
+    end
+
+    assert {:error, late} =
+             FerricStore.flow_approval_approve(id, approver: "admin", now_ms: 11_000)
+
+    assert late.message =~ "expired before it was decided"
+    assert {:ok, %{status: :expired}} = FerricStore.flow_approval_get(id)
+  end
+
   test "approval list filters pending requests and governance overview summarizes records" do
     approval_id = unique_flow_id("gov-approval-list")
     budget_scope = unique_flow_id("gov-overview-budget")
@@ -607,10 +650,12 @@ defmodule Ferricstore.FlowGovernanceTest do
                now_ms: 1_000
              )
 
-    assert {:ok, approvals} = FerricStore.flow_approval_list(status: :pending, scope: @partition)
+    assert {:ok, approvals} =
+             FerricStore.flow_approval_list(status: :pending, scope: @partition, now_ms: 1_001)
+
     assert Enum.any?(approvals, &(&1.id == approval_id))
 
-    assert {:ok, overview} = FerricStore.flow_governance_overview(limit: 200)
+    assert {:ok, overview} = FerricStore.flow_governance_overview(limit: 200, now_ms: 1_001)
     assert overview.counts.pending_approvals >= 1
     assert overview.counts.budgets >= 1
     assert overview.counts.limits >= 1

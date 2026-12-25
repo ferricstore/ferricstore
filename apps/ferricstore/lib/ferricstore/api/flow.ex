@@ -128,6 +128,14 @@ defmodule FerricStore.API.Flow do
   internal storage up to `:payload_max_bytes`, capped by the
   `:flow_payload_return_max_bytes` application limit (64 KiB by default). Larger values return
   `:payload_omitted`/`:result_omitted`/`:error_omitted` with the stored size.
+
+  `:values` adds the named values: `true` for all of them, or a list of names.
+  They come whole unless `:value_max_bytes` limits them. A value over the limit
+  is left out of `:values`; its name is in `:value_omitted`, and its stored size
+  in `:value_sizes`.
+
+      FerricStore.flow_get("order-1", values: ["invoice"], value_max_bytes: 4_096)
+      #=> {:ok, %{value_omitted: %{"invoice" => true}, value_sizes: %{"invoice" => 81_920}, ...}}
   """
   @spec flow_get(binary(), keyword()) :: {:ok, map() | nil} | {:error, binary()}
   def flow_get(id, opts \\ [])

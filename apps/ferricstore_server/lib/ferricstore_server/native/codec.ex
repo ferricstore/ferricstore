@@ -2824,9 +2824,9 @@ defmodule FerricstoreServer.Native.Codec do
 
   defp response_value(status, value) when is_map(value) do
     value
-    |> Map.put_new("code", Atom.to_string(status))
-    |> Map.put_new("retryable", retryable?(status))
-    |> Map.put_new("safe_to_retry", retryable?(status))
+    |> put_missing(:code, "code", Atom.to_string(status))
+    |> put_missing(:retryable, "retryable", retryable?(status))
+    |> put_missing(:safe_to_retry, "safe_to_retry", retryable?(status))
   end
 
   defp response_value(status, value) do
@@ -2838,6 +2838,14 @@ defmodule FerricstoreServer.Native.Codec do
       "retry_after_ms" => retry_after_ms(status)
     }
   end
+
+  # Governance refusals carry atom keys. An atom and a string of one name would
+  # be written as the same key twice, which clients refuse to decode.
+  defp put_missing(map, atom_key, key, _value)
+       when is_map_key(map, atom_key) or is_map_key(map, key),
+       do: map
+
+  defp put_missing(map, _atom_key, key, value), do: Map.put(map, key, value)
 
   defp retryable?(status), do: status in [:busy, :reroute]
   defp retry_after_ms(:busy), do: 100

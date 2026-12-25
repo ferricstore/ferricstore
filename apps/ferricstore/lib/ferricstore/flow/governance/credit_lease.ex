@@ -80,11 +80,15 @@ defmodule Ferricstore.Flow.Governance.CreditLease do
     end
   end
 
+  # `gather?: true` (cluster feature level 13) also takes credits other shards
+  # hold and do not use, when that makes the grant whole.
   def grant(%Owner{} = owner, shard_id, requested, opts)
       when is_integer(requested) and requested > 0 do
     now_ms = Keyword.fetch!(opts, :now_ms)
     ttl_ms = Keyword.fetch!(opts, :ttl_ms)
+    gather? = Keyword.get(opts, :gather?, false)
     owner = reclaim_expired(owner, now_ms)
+    owner = if gather?, do: gather_idle(owner, shard_id, requested), else: owner
     grant = min(requested, owner.free)
 
     cond do
@@ -114,9 +118,12 @@ defmodule Ferricstore.Flow.Governance.CreditLease do
 
         {:ok, owner, lease}
 
+      gather? ->
+        {:error, exhausted(owner, shard_id, requested, opts), owner}
+
       true ->
         owner = mark_reclaim(owner, shard_id, requested)
-        {:error, exhausted(owner, requested), owner}
+        {:error, exhausted(owner, shard_id, requested, opts), owner}
     end
   end
 
@@ -145,9 +152,12 @@ defmodule Ferricstore.Flow.Governance.CreditLease do
             {:error, "ERR flow limit now_ms cannot precede last_spend_at_ms", owner}
 
           lease.available >= amount ->
+            available = lease.available - amount
+
             lease = %Lease{
               lease
-              | available: lease.available - amount,
+              | available: available,
+                pending_reclaim: spend_pending_reclaim(lease, available, opts),
                 in_use: lease.in_use + amount,
                 last_spend_at_ms: now_ms,
                 expires_at_ms: spend_expires_at_ms(lease, now_ms, opts),
@@ -158,11 +168,11 @@ defmodule Ferricstore.Flow.Governance.CreditLease do
             {:ok, owner, lease}
 
           true ->
-            {:error, exhausted(owner, amount), owner}
+            {:error, exhausted(owner, shard_id, amount, opts), owner}
         end
 
       _other ->
-        {:error, exhausted(owner, amount), owner}
+        {:error, exhausted(owner, shard_id, amount, opts), owner}
     end
   end
 
@@ -427,11 +437,78 @@ defmodule Ferricstore.Flow.Governance.CreditLease do
     %{owner | leases: leases}
   end
 
-  defp exhausted(%Owner{} = owner, requested) do
+  # Below level 13 a spend that leaves fewer credits than another shard asked
+  # for writes an invalid record, which every replica refuses the same way.
+  defp spend_pending_reclaim(lease, available, opts) do
+    if Keyword.get(opts, :gather?, false),
+      do: min(lease.pending_reclaim, available),
+      else: lease.pending_reclaim
+  end
+
+  # Moves idle credits of other shards, lowest shard first, to the free pool;
+  # none when they do not make the request whole.
+  defp gather_idle(%Owner{} = owner, shard_id, requested) do
+    missing = requested - owner.free
+    idle = owner.leases |> Map.delete(shard_id) |> idle_credits()
+
+    if missing > 0 and idle >= missing do
+      {leases, 0} =
+        owner.leases
+        |> Enum.sort_by(fn {id, _lease} -> id end)
+        |> Enum.reduce({owner.leases, missing}, fn
+          {^shard_id, _lease}, acc ->
+            acc
+
+          {id, lease}, {leases, missing} ->
+            taken = min(lease.available, missing)
+            available = lease.available - taken
+
+            lease = %{
+              lease
+              | available: available,
+                pending_reclaim: min(lease.pending_reclaim, available)
+            }
+
+            {Map.put(leases, id, lease), missing - taken}
+        end)
+
+      %{owner | leases: leases, free: owner.free + missing}
+    else
+      owner
+    end
+  end
+
+  defp idle_credits(leases) do
+    Enum.reduce(leases, 0, fn {_shard_id, lease}, total -> total + lease.available end)
+  end
+
+  @doc false
+  # The credits a spend can take from a lease. Below level 13 (`gather?`) those
+  # another shard asked for stay out of reach until the lease expires.
+  def spendable(%{available: available}, true), do: available
+  def spendable(lease, false), do: max(lease.available - lease.pending_reclaim, 0)
+
+  # `free` is what the shard can still get: the free pool and its own credits,
+  # and with `gather?` those the other shards do not use.
+  defp exhausted(%Owner{} = owner, shard_id, requested, opts) do
+    gather? = Keyword.get(opts, :gather?, false)
+    leases = if gather?, do: owner.leases, else: Map.take(owner.leases, [shard_id])
+
+    reachable =
+      Enum.reduce(leases, owner.free, fn {_shard_id, lease}, total ->
+        total + spendable(lease, gather?)
+      end)
+
+    exhausted(owner, requested, reachable)
+  end
+
+  @doc false
+  # The refusal of `requested` credits when `free` of them can be had.
+  def exhausted(%{scope: _, limit: _} = owner, requested, free) do
     Decision.limit_exceeded(%{
       scope: owner.scope,
       requested: requested,
-      free: owner.free,
+      free: free,
       limit: owner.limit,
       policy: "limit",
       message: "Governance credits exhausted for #{owner.scope}"

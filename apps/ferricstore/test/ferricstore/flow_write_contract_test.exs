@@ -176,15 +176,14 @@ defmodule Ferricstore.FlowWriteContractTest do
 
     [function_source] =
       Regex.run(
-        ~r/defp state_run_results\(ctx, keyed_commands, callbacks\).*?^  end/ms,
+        ~r/defp state_run_results\(ctx, commands\).*?^  end/ms,
         source
       )
 
-    assert function_source =~ "start_and_claim_run_results(ctx, keyed_commands, callbacks)"
-    assert source =~ "named_value_put_run_results(ctx, keyed_commands, callbacks)"
-    assert source =~ "transition_run_results(ctx, keyed_commands, callbacks)"
-    assert source =~ "defp transition_run_results(ctx, keyed_commands, callbacks)"
-    assert source =~ "Router.flow_transition_batch(attrs_list)"
+    assert function_source =~ "start_and_claim_attrs_from_commands(commands)"
+    assert function_source =~ "named_value_put_attrs_from_commands(commands)"
+    assert function_source =~ "transition_attrs_from_commands(commands)"
+    assert function_source =~ "Router.flow_transition_batch(ctx, attrs_list)"
 
     [router_function_source] =
       Regex.run(~r/def flow_transition_batch\(ctx, attrs_list\).*?^  end/ms, router_source)

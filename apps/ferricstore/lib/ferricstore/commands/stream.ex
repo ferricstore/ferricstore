@@ -157,15 +157,7 @@ defmodule Ferricstore.Commands.Stream do
         do_xread(stream_ids, count, store)
 
       {:ok, count, {:block, timeout_ms}, stream_ids} ->
-        # Try an immediate read first. If data is available, return it.
-        result = do_xread(stream_ids, count, store)
-
-        if result == [] do
-          # No data available -- signal the connection layer to block.
-          {:block, timeout_ms, stream_ids, count}
-        else
-          result
-        end
+        do_blocking_xread(stream_ids, count, timeout_ms, store)
 
       {:error, _} = err ->
         err
@@ -375,13 +367,7 @@ defmodule Ferricstore.Commands.Stream do
   def handle_ast({:xread, count, {:block, timeout_ms}, stream_ids}, store) do
     with {:ok, count} <- normalize_ast_count(count),
          :ok <- validate_ast_timeout(timeout_ms) do
-      result = do_xread(stream_ids, count, store)
-
-      if result == [] do
-        {:block, timeout_ms, stream_ids, count}
-      else
-        result
-      end
+      do_blocking_xread(stream_ids, count, timeout_ms, store)
     end
   end
 
@@ -1090,30 +1076,46 @@ defmodule Ferricstore.Commands.Stream do
   defp xread_results([], _count, _store, acc), do: acc
 
   defp xread_results([{key, id_str} | rest], count, store, acc) do
-    # Handle "$" -- resolve to current last ID of the stream.
-    resolved_id =
-      if id_str == "$" do
-        case Meta.entries(key, store) do
-          [{^key, _len, _first, last, _ms, _seq}] -> last
-          [] -> "0-0"
-          {:error, _} = error -> error
-        end
-      else
-        id_str
-      end
-
-    # For XREAD, the start is exclusive (entries > id).
-    case resolved_id do
-      {:error, {:storage_read_failed, _reason}} = failure ->
-        ReadResult.command_error(failure)
-
-      {:error, _} = error ->
-        error
-
-      resolved_id ->
-        xread_from_resolved_id(rest, key, resolved_id, count, store, acc)
+    case resolve_last_id(key, id_str, store) do
+      {:error, _} = error -> error
+      resolved_id -> xread_from_resolved_id(rest, key, resolved_id, count, store, acc)
     end
   end
+
+  # Reads at once when there is something to read; otherwise the connection
+  # waits. The wait reads again after each new entry, so "$" must stay the last
+  # id of now: resolved again, it would be the new entry itself.
+  defp do_blocking_xread(stream_ids, count, timeout_ms, store) do
+    with {:ok, stream_ids} <- resolve_last_ids(stream_ids, store, []) do
+      case do_xread(stream_ids, count, store) do
+        [] -> {:block, timeout_ms, stream_ids, count}
+        result -> result
+      end
+    end
+  end
+
+  defp resolve_last_ids([], _store, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp resolve_last_ids([{key, id_str} | rest], store, acc) do
+    case resolve_last_id(key, id_str, store) do
+      {:error, _} = error -> error
+      resolved_id -> resolve_last_ids(rest, store, [{key, resolved_id} | acc])
+    end
+  end
+
+  defp resolve_last_id(key, "$", store) do
+    ensure_meta_table()
+
+    case Meta.entries(key, store) do
+      [{^key, _len, _first, last, _ms, _seq}] -> last
+      [] -> "0-0"
+      {:error, {:storage_read_failed, _reason}} = failure -> ReadResult.command_error(failure)
+      {:error, _} = error -> error
+    end
+  end
+
+  # For XREAD, the start is exclusive (entries > id).
+  defp resolve_last_id(_key, id_str, _store), do: id_str
 
   defp xread_from_resolved_id(rest, key, resolved_id, count, store, acc) do
     case ID.parse_exclusive_start(resolved_id) do

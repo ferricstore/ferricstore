@@ -2,13 +2,80 @@ defmodule Ferricstore.Flow.PolicyPatch do
   @moduledoc false
 
   @reserved_options [:expected_generation, :replace, :state]
+  # `max_active_ms` in a state and `mode` outside one have their own errors.
+  @type_names ~w(governance indexed_attributes indexed_state_meta max_active_ms mode
+                 retention retry states version)
+  @state_names ~w(governance max_active_ms mode retention retry)
+  # The names Flows are created with stand for the ones inside `retention`.
+  @retention_names %{
+    "retention_ttl_ms" => :ttl_ms,
+    "history_max_events" => :history_max_events,
+    "history_hot_max_events" => :history_hot_max_events
+  }
 
-  @spec from_opts(keyword()) :: map()
+  @spec from_opts(keyword()) :: {:ok, map()} | {:error, binary()}
   def from_opts(opts) when is_list(opts) do
     opts
     |> Keyword.drop(@reserved_options)
     |> Map.new()
     |> normalize_policy_patch()
+    |> known_names(@type_names)
+  end
+
+  # A misspelled option is refused: dropped, it would look installed.
+  defp known_names(policy, names) do
+    {outside_retention, policy} =
+      Map.split_with(policy, fn {key, _value} -> is_map_key(@retention_names, to_string(key)) end)
+
+    case Enum.find(Map.keys(policy), &(to_string(&1) not in names)) do
+      nil -> policy |> put_retention(outside_retention) |> known_state_names()
+      unknown -> {:error, "ERR flow policy has no option #{unknown}"}
+    end
+  end
+
+  defp put_retention(policy, outside) when map_size(outside) == 0, do: policy
+
+  # What `retention` itself says wins over the names outside it.
+  defp put_retention(policy, outside) do
+    key = if is_map_key(policy, "retention"), do: "retention", else: :retention
+
+    case Map.get(policy, key, %{}) do
+      retention when is_map(retention) ->
+        said = Enum.map(Map.keys(retention), &to_string/1)
+
+        added =
+          for {name, value} <- outside,
+              name = Map.fetch!(@retention_names, to_string(name)),
+              to_string(name) not in said,
+              into: %{},
+              do: {name, value}
+
+        Map.put(policy, key, Map.merge(added, retention))
+
+      _refused_later ->
+        policy
+    end
+  end
+
+  defp known_state_names(policy) do
+    key = if is_map_key(policy, "states"), do: "states", else: :states
+
+    case policy do
+      %{^key => states} when is_map(states) ->
+        Enum.reduce_while(states, {:ok, policy}, fn
+          {state, config}, {:ok, policy} when is_map(config) ->
+            case known_names(config, @state_names) do
+              {:ok, config} -> {:cont, {:ok, put_in(policy, [key, state], config)}}
+              {:error, _reason} = error -> {:halt, error}
+            end
+
+          _state_removed_or_refused_later, acc ->
+            {:cont, acc}
+        end)
+
+      _no_states ->
+        {:ok, policy}
+    end
   end
 
   @spec policy_attrs(map() | nil, map(), boolean()) :: map()

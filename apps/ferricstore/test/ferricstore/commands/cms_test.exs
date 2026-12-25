@@ -211,7 +211,12 @@ defmodule Ferricstore.Commands.CMSTest do
 
     test "returns error when key does not exist" do
       store = ProbMockStore.make_cms()
-      assert {:error, _} = CMS.handle("CMS.INCRBY", ["missing", "elem1", "1"], store)
+
+      assert {:error, "ERR CMS: key does not exist"} =
+               CMS.handle("CMS.INCRBY", ["missing", "elem1", "1"], store)
+
+      assert {:error, "ERR CMS: key does not exist"} =
+               CMS.handle_ast({:cms_incrby, "missing", [{"elem1", 1}]}, store)
     end
 
     test "returns error with odd number of element/count args" do
@@ -438,7 +443,14 @@ defmodule Ferricstore.Commands.CMSTest do
 
     test "returns error when source key does not exist" do
       store = ProbMockStore.make_cms()
-      assert {:error, _} = CMS.handle("CMS.MERGE", ["dst", "1", "missing"], store)
+
+      assert {:error, "ERR CMS: key does not exist"} =
+               CMS.handle("CMS.MERGE", ["dst", "1", "missing"], store)
+
+      :ok = CMS.handle("CMS.INITBYDIM", ["src", "100", "5"], store)
+
+      assert {:error, "ERR CMS: key does not exist"} =
+               CMS.handle("CMS.MERGE", ["dst", "2", "src", "missing"], store)
     end
 
     test "returns error when numkeys is zero" do

@@ -16,6 +16,7 @@ defmodule Ferricstore.Commands.CMS do
   @max_cms_counters 16_777_216
   @max_batch_items 10_000
   @max_int64 9_223_372_036_854_775_807
+  @no_sketch {:error, "ERR CMS: key does not exist"}
   @min_int64 -9_223_372_036_854_775_808
 
   # -------------------------------------------------------------------
@@ -149,7 +150,7 @@ defmodule Ferricstore.Commands.CMS do
     with :ok <- validate_batch_count(length(elements)) do
       case cms_read_status(key, store) do
         :ok -> do_cms_query(key, elements, store)
-        :missing -> {:error, "ERR CMS: key does not exist"}
+        :missing -> @no_sketch
         {:error, _} = error -> error
       end
     end
@@ -161,7 +162,7 @@ defmodule Ferricstore.Commands.CMS do
   defp cms_info_args([key], store) do
     case cms_read_status(key, store) do
       :ok -> do_cms_info(key, store)
-      :missing -> {:error, "ERR CMS: key does not exist"}
+      :missing -> @no_sketch
       {:error, _} = error -> error
     end
   end
@@ -179,7 +180,7 @@ defmodule Ferricstore.Commands.CMS do
         counts
 
       {:error, "enoent"} ->
-        missing_or_wrongtype(key, store, {:error, "ERR CMS: key does not exist"})
+        missing_or_wrongtype(key, store, @no_sketch)
 
       {:error, :timeout} ->
         {:error, "ERR timeout"}
@@ -199,7 +200,7 @@ defmodule Ferricstore.Commands.CMS do
         ["width", width, "depth", depth, "count", count]
 
       {:error, "enoent"} ->
-        missing_or_wrongtype(key, store, {:error, "ERR CMS: key does not exist"})
+        missing_or_wrongtype(key, store, @no_sketch)
 
       {:error, :timeout} ->
         {:error, "ERR timeout"}
@@ -394,11 +395,19 @@ defmodule Ferricstore.Commands.CMS do
 
   defp cms_file_info_for_key(store, key) do
     path = prob_path(store, key, "cms")
-    NIF.cms_file_info(path)
+
+    case NIF.cms_file_info(path) do
+      {:error, reason} when reason in [:enoent, "enoent"] ->
+        missing_or_wrongtype(key, store, @no_sketch)
+
+      other ->
+        other
+    end
   end
 
   defp normalize_result({:ok, result}), do: result
   defp normalize_result(:ok), do: :ok
+  defp normalize_result({:error, reason}) when reason in [:enoent, "enoent"], do: @no_sketch
   defp normalize_result({:error, _} = err), do: err
   defp normalize_result(other), do: other
 
@@ -537,15 +546,18 @@ defmodule Ferricstore.Commands.CMS do
   end
 
   defp validate_sketch_dims(store, src_keys, first_w, first_d) do
-    all_valid =
-      Enum.all?(src_keys, fn k ->
-        case cms_file_info_for_key(store, k) do
-          {:ok, {w, d, _}} -> w == first_w and d == first_d
-          _ -> false
-        end
-      end)
+    Enum.reduce_while(src_keys, :ok, fn key, :ok ->
+      case cms_file_info_for_key(store, key) do
+        {:ok, {^first_w, ^first_d, _count}} ->
+          {:cont, :ok}
 
-    if all_valid, do: :ok, else: {:error, "ERR CMS: width/depth of src sketches must be equal"}
+        {:ok, _other_dims} ->
+          {:halt, {:error, "ERR CMS: width/depth of src sketches must be equal"}}
+
+        {:error, _reason} = error ->
+          {:halt, error}
+      end
+    end)
   end
 
   defp check_source_types(src_keys, store) do
