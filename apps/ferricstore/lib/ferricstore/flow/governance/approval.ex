@@ -45,6 +45,17 @@ defmodule Ferricstore.Flow.Governance.Approval do
   def reject(%__MODULE__{} = approval, opts), do: decide(approval, :rejected, opts)
 
   @doc false
+  # The approval as it stands at `now_ms`: one nobody decided in time is expired
+  # from then on, also before a late decision records it.
+  def as_of(%__MODULE__{status: :pending} = approval, now_ms) do
+    if expired?(approval, now_ms),
+      do: %{approval | status: :expired, decided_at_ms: approval.expires_at_ms},
+      else: approval
+  end
+
+  def as_of(%__MODULE__{} = approval, _now_ms), do: approval
+
+  @doc false
   def valid?(%__MODULE__{} = approval) do
     required_dimension?(approval.id) and required_dimension?(approval.flow_id) and
       required_dimension?(approval.scope) and non_negative_integer?(approval.requested_at_ms) and

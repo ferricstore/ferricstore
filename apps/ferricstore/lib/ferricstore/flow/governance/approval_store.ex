@@ -106,13 +106,15 @@ defmodule Ferricstore.Flow.Governance.ApprovalStore do
 
   def get(ctx, id, opts) when is_binary(id) and id != "" and is_list(opts) do
     with true <- Keyword.keyword?(opts),
+         {:ok, now_ms} <- optional_now_ms(opts),
          {:ok, key} <- approval_key(id) do
       case Router.get(ctx, key) do
         nil ->
           {:ok, nil}
 
         value when is_binary(value) ->
-          with {:ok, approval} <- decode(value), do: {:ok, View.public(approval)}
+          with {:ok, approval} <- decode(value),
+               do: {:ok, approval |> Approval.as_of(now_ms) |> View.public()}
 
         _other ->
           {:error, "ERR flow approval record is corrupt"}
@@ -130,11 +132,12 @@ defmodule Ferricstore.Flow.Governance.ApprovalStore do
   def list(ctx, opts) when is_list(opts) do
     with true <- Keyword.keyword?(opts),
          {:ok, limit} <- optional_limit(opts),
+         {:ok, now_ms} <- optional_now_ms(opts),
          {:ok, status} <- optional_status(opts),
          {:ok, scopes} <- optional_scope_filters(opts),
          {:ok, flow_id} <- optional_filter_binary(opts, :flow_id),
          {:ok, approvals} <-
-           collect_list_approvals(ctx, status, scopes, flow_id, limit) do
+           collect_list_approvals(ctx, {status, now_ms}, scopes, flow_id, limit) do
       {:ok, approvals}
     else
       false -> {:error, "ERR flow approval opts must be a keyword list"}
@@ -233,14 +236,14 @@ defmodule Ferricstore.Flow.Governance.ApprovalStore do
     |> Enum.take(limit)
   end
 
-  defp load_list_approval(ctx, key, status, scopes, flow_id) do
+  defp load_list_approval(ctx, key, {status, now_ms}, scopes, flow_id) do
     case Router.get(ctx, key) do
       nil ->
         :skip
 
       value when is_binary(value) ->
         with {:ok, approval} <- decode(value) do
-          approval = View.public(approval)
+          approval = approval |> Approval.as_of(now_ms) |> View.public()
 
           if matches_status?(approval, status) and matches_scope?(approval, scopes) and
                matches_binary?(approval, :flow_id, flow_id),
