@@ -359,6 +359,9 @@ defmodule Ferricstore.Commands.Native do
   defp fetch_or_compute_error(reason) when is_binary(reason),
     do: {:error, "ERR compute failed: " <> reason}
 
+  defp fetch_or_compute_error(:timeout),
+    do: {:error, "ERR compute failed: the value was not computed in time; try again"}
+
   defp fetch_or_compute_error(reason),
     do: {:error, "ERR compute failed: " <> inspect(reason, limit: 20, printable_limit: 256)}
 
