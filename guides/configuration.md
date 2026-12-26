@@ -318,6 +318,49 @@ config :ferricstore, :eviction_policy, :allkeys_lru
 config :ferricstore, :memory_guard_interval_ms, 100
 ```
 
+### When the Disk or the Machine's Memory Fills Up
+
+A second guard looks once a second at the disk under `:data_dir` and at the
+memory of the whole process, against the container's or the machine's. It slows
+work down while there is still room to finish what is running:
+
+| Disk | Memory (RSS) | What happens |
+|------|--------------|--------------|
+| 80% | 80% | A warning in the log. Clean-up runs harder. |
+| 82% | 88% | New Flows are refused: `BUSY FerricStore overloaded: new Flow creates paused; retry_after_ms=2000 reason=disk_pressure` (or `rss_pressure`). They are taken again below 78% (disk) or 84% (memory). |
+| 90% | | String writes (`SET`, `MSET` and their batches) are refused: `ERR disk pressure on shard 0, rejecting write`. |
+| | 94% | New keys are refused: `KEYDIR_FULL cannot accept new keys, keydir RAM limit reached`. Keys that exist can be written. |
+
+Flows that exist are claimed and finished at every level, and reads go on.
+
+**What counts as full.** A disk up to 64 GiB is as full as its used space says.
+On a larger one, only FerricStore's own data counts, not the files of other
+programs: the guard compares what `:data_dir` holds with that and the free space
+together. With 10 GiB of its own and 90 GiB free, FerricStore uses 10% of what it
+can have, also on a 2 TB disk that is 95% full. Whoever filled the disk, little
+free space is judged as if the disk had 64 GiB:
+
+| Free space on a disk over 64 GiB | What happens |
+|------------|--------------|
+| under 11.5 GiB | New Flows are refused. |
+| under 6.4 GiB | String writes are refused. |
+
+| Option | Type | Default | Applies to | Description |
+|--------|------|---------|------------|-------------|
+| `:operational_guard_enabled` | `boolean` | `true` | Both | `false` turns this guard off. Writes then fail when the disk is full. |
+| `:operational_guard_interval_ms` | `integer` | `1_000` | Both | How often it looks. |
+| `:operational_disk_ratio_max_bytes` | `integer` | `68_719_476_736` | Both | The 64 GiB above. A larger number keeps more space free; one as large as the disk counts everybody's files again. |
+| `:flow_create_pause_disk_ratio`, `:flow_create_resume_disk_ratio` | `float` | `0.82`, `0.78` | Both | Where new Flows are refused, and taken again. |
+| `:operational_disk_pressure_ratio`, `:operational_disk_reject_ratio` | `float` | `0.80`, `0.90` | Both | Where clean-up runs harder, and where string writes are refused. |
+| `:flow_create_pause_rss_ratio`, `:flow_create_resume_rss_ratio` | `float` | `0.88`, `0.84` | Both | The same for memory: new Flows. |
+| `:operational_rss_pressure_ratio`, `:operational_rss_panic_ratio` | `float` | `0.80`, `0.94` | Both | The same for memory: clean-up, and new keys. |
+
+This node refuses new Flows under 23 GiB free, and string writes under 12.8 GiB:
+
+```elixir
+config :ferricstore, :operational_disk_ratio_max_bytes, 128 * 1024 * 1024 * 1024
+```
+
 ## Raft Consensus & Durability
 
 > See [Architecture Guide — Raft Consensus](architecture.md#raft-consensus) for

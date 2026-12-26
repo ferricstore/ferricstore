@@ -7,10 +7,17 @@ defmodule Ferricstore.OperationalGuard do
   real node/filesystem budgets and enters pressure mode before an ENOSPC or RSS
   collapse. Pressure accelerates retention/compaction; reject level gates writes
   cleanly through the existing write-path flags.
+
+  A large disk may be full of other programs' files. Once such a disk is filling
+  up, the guard measures what the data directory holds and goes by that and the
+  free space (`Ferricstore.OperationalLimits.count_store_share/3`). A process of
+  its own adds the files up, so a store of many files does not hold up the
+  checks; until the first result the whole disk counts.
   """
 
   use GenServer
 
+  alias Ferricstore.OperationalLimits
   alias Ferricstore.Store.DiskPressure
   require Logger
 
@@ -25,6 +32,13 @@ defmodule Ferricstore.OperationalGuard do
   @default_interval_ms 1_000
   @default_lmdb_mmap_reclaim_interval_ms 10_000
   @rewrite_index_reclaim_interval_ms 30_000
+
+  # A measurement of the data directory is good for 10 s, or for 20 times as long
+  # as it took. The first one is waited for: a node that just started on a shared
+  # disk would refuse its first Flows otherwise.
+  @store_bytes_interval_ms 10_000
+  @store_bytes_took_factor 20
+  @first_store_bytes_wait_ms 1_000
 
   @spec start_link(keyword()) :: GenServer.on_start() | :ignore
   def start_link(opts \\ []) do
@@ -111,7 +125,7 @@ defmodule Ferricstore.OperationalGuard do
       shard_count: shard_count,
       data_dir: data_dir,
       interval_ms: interval_ms,
-      limits_fun: Keyword.get(opts, :limits_fun, &Ferricstore.OperationalLimits.snapshot/1),
+      limits_fun: Keyword.get(opts, :limits_fun, &OperationalLimits.snapshot/1),
       apply_disk_pressure_fun:
         Keyword.get(opts, :apply_disk_pressure_fun, &apply_disk_pressure/3),
       apply_memory_pressure_fun:
@@ -122,6 +136,10 @@ defmodule Ferricstore.OperationalGuard do
       lmdb_reclaim_fun:
         Keyword.get(opts, :lmdb_reclaim_fun, &Ferricstore.Flow.LMDB.release_all/0),
       telemetry_fun: Keyword.get(opts, :telemetry_fun, &:telemetry.execute/3),
+      store_bytes_fun: Keyword.get(opts, :store_bytes_fun, &Ferricstore.StoreDiskUsage.bytes/1),
+      store_bytes: nil,
+      store_bytes_due_at: nil,
+      store_bytes_worker: nil,
       last_snapshot: nil,
       last_admission: nil,
       last_lmdb_mmap_reclaim_at: nil
@@ -153,6 +171,7 @@ defmodule Ferricstore.OperationalGuard do
       )
 
     snapshot = Map.put(snapshot, :active_memory, active_memory_snapshot(state))
+    {snapshot, state} = count_store_share(snapshot, state)
 
     update_flags(snapshot)
     state.apply_disk_pressure_fun.(state.ctx, state.shard_count, snapshot.disk.level)
@@ -166,6 +185,10 @@ defmodule Ferricstore.OperationalGuard do
 
     Process.send_after(self(), :check, state.interval_ms)
     {:noreply, %{state | last_snapshot: snapshot, last_admission: admission}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{store_bytes_worker: ref} = state) do
+    {:noreply, store_bytes_measured(state, reason)}
   end
 
   def handle_info(:reclaim_rewrite_indexes, state) do
@@ -193,6 +216,79 @@ defmodule Ferricstore.OperationalGuard do
       send(self(), :reclaim_rewrite_indexes)
       Map.put(state, :rewrite_index_reclaim_started?, true)
     end
+  end
+
+  defp count_store_share(%{disk: disk} = snapshot, state) do
+    if disk.total_bytes > OperationalLimits.disk_ratio_max_bytes() and
+         is_number(disk.used_ratio) and disk.used_ratio >= lowest_disk_ratio() do
+      state = measure_store_bytes(state)
+
+      case state.store_bytes do
+        nil ->
+          {snapshot, state}
+
+        bytes ->
+          {%{snapshot | disk: OperationalLimits.count_store_share(disk, bytes)}, state}
+      end
+    else
+      {snapshot, state}
+    end
+  end
+
+  # Below this fill, whose data is on the disk changes nothing.
+  defp lowest_disk_ratio do
+    Enum.min([
+      configured_ratio(:operational_disk_warn_ratio, 0.70),
+      configured_ratio(:operational_disk_pressure_ratio, 0.80),
+      configured_ratio(:flow_create_resume_disk_ratio, 0.78),
+      configured_ratio(:flow_create_pause_disk_ratio, 0.82)
+    ])
+  end
+
+  defp measure_store_bytes(%{store_bytes_worker: ref} = state) when is_reference(ref), do: state
+
+  defp measure_store_bytes(state) do
+    if state.store_bytes_due_at && monotonic_ms() < state.store_bytes_due_at do
+      state
+    else
+      %{store_bytes_fun: measure, data_dir: data_dir} = state
+
+      {_pid, ref} =
+        spawn_monitor(fn ->
+          started = monotonic_ms()
+          bytes = measure.(data_dir)
+          exit({:store_bytes, bytes, monotonic_ms() - started})
+        end)
+
+      state = %{state | store_bytes_worker: ref}
+      if state.store_bytes, do: state, else: await_store_bytes(state)
+    end
+  end
+
+  defp await_store_bytes(%{store_bytes_worker: ref} = state) do
+    receive do
+      {:DOWN, ^ref, :process, _pid, reason} -> store_bytes_measured(state, reason)
+    after
+      @first_store_bytes_wait_ms -> state
+    end
+  end
+
+  # A measurement that failed keeps the last result and is tried again.
+  defp store_bytes_measured(state, reason) do
+    {bytes, took_ms} =
+      case reason do
+        {:store_bytes, bytes, took_ms} when is_integer(bytes) -> {bytes, took_ms}
+        _failed -> {state.store_bytes, 0}
+      end
+
+    due_in_ms = max(@store_bytes_interval_ms, took_ms * @store_bytes_took_factor)
+
+    %{
+      state
+      | store_bytes: bytes,
+        store_bytes_due_at: monotonic_ms() + due_in_ms,
+        store_bytes_worker: nil
+    }
   end
 
   defp enabled? do
@@ -227,7 +323,7 @@ defmodule Ferricstore.OperationalGuard do
 
   defp apply_flow_admission(snapshot) do
     rss_ratio = snapshot.memory.rss_ratio
-    disk_ratio = snapshot.disk.used_ratio
+    disk_ratio = disk_pressure_ratio(snapshot)
     admission = Ferricstore.Flow.Admission.status()
     paused? = admission.reject_new_creates?
 
@@ -277,6 +373,8 @@ defmodule Ferricstore.OperationalGuard do
   catch
     _, _ -> :ok
   end
+
+  defp disk_pressure_ratio(%{disk: disk}), do: Map.get(disk, :pressure_ratio, disk.used_ratio)
 
   defp rss_create_pause_needed?(snapshot, rss_ratio, pause_rss_ratio) do
     ratio_reached?(rss_ratio, pause_rss_ratio) and
@@ -447,6 +545,7 @@ defmodule Ferricstore.OperationalGuard do
         disk_level: snapshot.disk.level,
         rss_ratio: snapshot.memory.rss_ratio,
         disk_ratio: snapshot.disk.used_ratio,
+        disk_pressure_ratio: disk_pressure_ratio(snapshot),
         data_dir: snapshot.data_dir,
         shard_count: snapshot.shard_count
       }
@@ -491,6 +590,7 @@ defmodule Ferricstore.OperationalGuard do
         Logger.warning(
           "operational disk pressure: level=#{snapshot.disk.level} " <>
             "used_bytes=#{snapshot.disk.used_bytes} total_bytes=#{snapshot.disk.total_bytes} " <>
+            "store_bytes=#{Map.get(snapshot.disk, :store_bytes, :not_measured)} " <>
             "writes_rejected=#{reject_writes?()}"
         )
       else

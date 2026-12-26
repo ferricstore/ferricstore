@@ -23,7 +23,10 @@ defmodule Ferricstore.OperationalGuardTest do
           :flow_create_resume_keydir_bytes,
           :flow_lmdb_mmap_reclaim_interval_ms,
           :flow_lmdb_mmap_reclaim_rss_ratio,
-          :flow_lmdb_mmap_reclaim_enabled
+          :flow_lmdb_mmap_reclaim_enabled,
+          :operational_disk_total_bytes,
+          :operational_disk_available_bytes,
+          :operational_disk_ratio_max_bytes
         ],
         fn key -> {key, Application.get_env(:ferricstore, key)} end
       )
@@ -244,6 +247,137 @@ defmodule Ferricstore.OperationalGuardTest do
     assert logs =~ "used_bytes=91"
     assert logs =~ "total_bytes=100"
     assert logs =~ "writes_rejected=true"
+  end
+
+  describe "a large disk that other programs fill" do
+    @gib 1024 * 1024 * 1024
+
+    setup do
+      dir = Path.join(System.tmp_dir!(), "guard-disk-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(dir)
+      File.write!(Path.join(dir, "data"), "small")
+      on_exit(fn -> File.rm_rf!(dir) end)
+      {:ok, dir: dir}
+    end
+
+    test "takes Flows and writes while there is room for its own data", %{dir: dir} do
+      disk(1_800, 90)
+      start_guard(dir)
+
+      assert %{level: :ok} = checked_disk()
+      refute Admission.reject_new_creates?()
+      refute OperationalGuard.reject_writes?()
+    end
+
+    test "pauses new Flows, then writes, when little space is free at all", %{dir: dir} do
+      disk(1_800, 11)
+      start_guard(dir)
+
+      assert %{level: :pressure} = checked_disk()
+      assert %{reject_new_creates?: true, reason: :disk_pressure} = Admission.status()
+      refute OperationalGuard.reject_writes?()
+
+      disk(1_800, 6)
+      assert %{level: :reject} = checked_disk()
+      assert OperationalGuard.reject_writes?()
+
+      disk(1_800, 90)
+      assert %{level: :ok} = checked_disk()
+      refute Admission.reject_new_creates?()
+      refute OperationalGuard.reject_writes?()
+    end
+
+    test "goes by the whole disk when the data on it is FerricStore's", %{dir: dir} do
+      disk(1_800, 90)
+      start_guard(dir, store_bytes_fun: fn ^dir -> 1_700 * @gib end)
+
+      assert %{level: :reject, store_bytes: store_bytes} = checked_disk()
+      assert store_bytes == 1_700 * @gib
+      assert Admission.reject_new_creates?()
+      assert OperationalGuard.reject_writes?()
+    end
+
+    test "goes by the whole disk until the data is measured", %{dir: dir} do
+      parent = self()
+      disk(1_800, 90)
+
+      start_guard(dir,
+        store_bytes_fun: fn ^dir ->
+          send(parent, {:measuring, self()})
+          receive do: ({:bytes, bytes} -> bytes)
+        end
+      )
+
+      assert_receive {:measuring, worker}, 1_000
+      # The guard answers while the measurement still runs.
+      assert %{level: :panic} = checked_disk()
+      assert Admission.reject_new_creates?()
+
+      # Two checks went by, and one measurement runs.
+      refute_received {:measuring, _second}
+
+      ref = Process.monitor(worker)
+      send(worker, {:bytes, @gib})
+      assert_receive {:DOWN, ^ref, :process, ^worker, _reason}, 1_000
+      assert %{level: :ok} = checked_disk()
+      refute Admission.reject_new_creates?()
+    end
+
+    test "keeps going by the whole disk when the measurement fails", %{dir: dir} do
+      disk(1_800, 90)
+      start_guard(dir, store_bytes_fun: fn _dir -> exit(:unreadable) end)
+
+      assert %{level: :panic} = checked_disk()
+      assert OperationalGuard.reject_writes?()
+    end
+
+    test "does not measure a small disk, or one with room", %{dir: dir} do
+      parent = self()
+      disk(64, 6)
+
+      start_guard(dir,
+        store_bytes_fun: fn _dir ->
+          send(parent, :measured)
+          0
+        end
+      )
+
+      assert %{level: :reject} = checked_disk()
+
+      disk(1_800, 900)
+      assert %{level: :ok} = checked_disk()
+      refute Admission.reject_new_creates?()
+      refute_received :measured
+    end
+  end
+
+  defp disk(total_gib, available_gib) do
+    Application.put_env(:ferricstore, :operational_disk_total_bytes, total_gib * @gib)
+    Application.put_env(:ferricstore, :operational_disk_available_bytes, available_gib * @gib)
+  end
+
+  # The guard as it runs in a node, with only the disk's size told to it.
+  defp start_guard(dir, opts \\ []) do
+    start_supervised!(
+      {OperationalGuard,
+       [
+         name: :operational_guard_disk,
+         shard_count: 1,
+         data_dir: dir,
+         interval_ms: 60_000,
+         memory_stats_fun: fn -> %{} end,
+         apply_disk_pressure_fun: fn _ctx, _count, _level -> :ok end,
+         apply_memory_pressure_fun: fn _level -> :ok end,
+         lmdb_reclaim_fun: fn -> {:ok, 0} end,
+         telemetry_fun: fn _event, _measurements, _metadata -> :ok end
+       ] ++ opts}
+    )
+  end
+
+  # What the next check finds.
+  defp checked_disk do
+    send(:operational_guard_disk, :check)
+    GenServer.call(:operational_guard_disk, :info).last_snapshot.disk
   end
 
   test "rss reject alone does not keep Flow creates paused below the hard create threshold" do
