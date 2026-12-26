@@ -82,32 +82,66 @@ defmodule Ferricstore.Flow.ClaimWaitLeaseTest do
     assert elapsed_ms < 4_000
   end
 
+  # A claim for any state finds the running Flow due as well, and looks at it
+  # again ten times a second at most.
   test "a claim that does not take over running Flows sleeps through a lease end",
        %{type: type, partition: partition} do
     :ok = FerricStore.flow_create("lease-1", type: type, partition_key: partition)
     assert {:ok, [_job]} = claim(type, partition, "gone", lease_ms: 50)
     Process.sleep(80)
 
-    for state <- [[], [state: "queued"]] do
+    for {state, most} <- [{[state: "queued"], 0}, {[], 7}] do
       waiting =
         Task.async(fn ->
+          receive do: (:go -> :ok)
           claim(type, partition, "next", [block_ms: 600, reclaim_expired: false] ++ state)
         end)
 
-      Process.sleep(100)
-      {:reductions, before} = Process.info(waiting.pid, :reductions)
-      Process.sleep(400)
-      {:reductions, later} = Process.info(waiting.pid, :reductions)
+      :erlang.trace(waiting.pid, true, [:receive])
+      send(waiting.pid, :go)
 
       assert {:ok, []} = Task.await(waiting)
-      assert later - before < 60_000, "#{inspect(state)} used #{later - before} reductions"
+      woken = woken_times(0)
+      assert woken <= most, "#{inspect(state)} was woken #{woken} times"
     end
   end
 
-  test "the lease end is only scheduled for the states the claim waits on", %{type: type} do
-    assert ClaimWaiterScheduler.schedule_next_lease_end(%{}, type, "queued", nil, :any) == :ok
-    assert ClaimWaiterScheduler.schedule_next_lease_end(%{}, type, "queued", nil, "p") == :ok
-    assert ClaimWaiterScheduler.schedule_next_lease_end(%{}, :bad, "queued", nil, "p") == :ok
+  test "a lease end wakes the claims that wait on its states and partition, and no others",
+       %{type: type, partition: partition} do
+    :ok = FerricStore.flow_create("lease-1", type: type, partition_key: partition)
+    assert {:ok, [_job]} = claim(type, partition, "gone", lease_ms: 300)
+    ctx = FerricStore.Instance.get(:default)
+
+    [waits, other_state, other_partition] =
+      for {state, partition} <- [
+            {"queued", partition},
+            {"other", partition},
+            {"queued", partition <> "-other"}
+          ] do
+        test = self()
+        name = {state, partition}
+
+        pid =
+          spawn_link(fn ->
+            keys = ClaimWaiters.wait_keys(type, state, nil, partition)
+            :ok = ClaimWaiters.register(keys, self(), System.system_time(:millisecond) + 5_000)
+            send(test, {:waiting, name})
+            wake = ClaimWaiters.message()
+            receive do: ({^wake, _key} -> send(test, {:woken, name}))
+          end)
+
+        assert_receive {:waiting, ^name}, 1_000
+        on_exit(fn -> Process.exit(pid, :kill) end)
+        name
+      end
+
+    assert :ok ==
+             ClaimWaiterScheduler.schedule_next_lease_end(ctx, type, "queued", nil, partition)
+
+    refute_receive {:woken, _name}, 100
+    assert_receive {:woken, ^waits}, 2_000
+    refute_receive {:woken, ^other_state}, 200
+    refute_receive {:woken, ^other_partition}, 0
   end
 
   defp claim(type, partition, worker, opts) do
@@ -117,6 +151,17 @@ defmodule Ferricstore.Flow.ClaimWaitLeaseTest do
   defp timed(fun) do
     {micros, result} = :timer.tc(fun)
     {div(micros, 1_000), result}
+  end
+
+  defp woken_times(count) do
+    wake = ClaimWaiters.message()
+
+    receive do
+      {:trace, _pid, :receive, {^wake, _key}} -> woken_times(count + 1)
+      {:trace, _pid, :receive, _other} -> woken_times(count)
+    after
+      0 -> count
+    end
   end
 
   defp wait_until_waiting(type, partition, tries \\ 100) do

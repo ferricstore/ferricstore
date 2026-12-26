@@ -1210,7 +1210,8 @@ defmodule FerricstoreServer.Native.Commands do
         {:hit, value} -> {:ok, ["hit", value], state}
         {:ok, value} -> {:ok, ["hit", value], state}
         {:compute, compute_hint, token} -> {:ok, ["compute", compute_hint, token], state}
-        {:error, reason} -> {:error, reason, state}
+        {:error, reason} when is_binary(reason) -> {:error, reason, state}
+        {:error, reason} -> {:error, Ferricstore.FetchOrCompute.failure_message(reason), state}
       end
     else
       {:error, reason} -> {:bad_request, reason, state}

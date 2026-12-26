@@ -160,6 +160,21 @@ defmodule Ferricstore.Commands.StreamXreadBlockTest do
     end
   end
 
+  describe "XREAD BLOCK with $ on a stream that expired" do
+    test "waits for the first entry of the new stream, whatever its id" do
+      store = FerricStore.Instance.get(:default)
+      key = ustream()
+      on_exit(fn -> FerricStore.del(key) end)
+
+      assert "9-0" = Stream.handle("XADD", [key, "9-0", "f", "old"], store)
+      assert {:ok, true} = FerricStore.pexpire(key, 20)
+      Process.sleep(40)
+
+      assert {:block, 100, [{^key, "0-0"}], :infinity} =
+               Stream.handle("XREAD", ["BLOCK", "100", "STREAMS", key, "$"], store)
+    end
+  end
+
   # ===========================================================================
   # XADD waiter notification
   # ===========================================================================

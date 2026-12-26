@@ -35,7 +35,32 @@ defmodule Ferricstore.Flow.Signal do
   end
 
   @doc false
+  # Signals of one Flow run in order, so one whose answer depends on the state
+  # is looked at after those before it that may move the Flow.
   def write_many(ctx, attrs_list) do
+    attrs_list
+    |> runs([], MapSet.new())
+    |> Enum.flat_map(&write_run(ctx, &1))
+  end
+
+  defp runs([], run, _moved), do: [Enum.reverse(run)]
+
+  defp runs([attrs | rest], run, moved) do
+    flow = {Map.get(attrs, :id), Map.get(attrs, :partition_key)}
+
+    cond do
+      condition_alone?(attrs) and MapSet.member?(moved, flow) ->
+        [Enum.reverse(run) | runs(rest, [attrs], MapSet.new())]
+
+      Map.get(attrs, :transition_to) != nil ->
+        runs(rest, [attrs | run], MapSet.put(moved, flow))
+
+      true ->
+        runs(rest, [attrs | run], moved)
+    end
+  end
+
+  defp write_run(ctx, attrs_list) do
     known = Enum.map(attrs_list, &known_answer(ctx, &1))
 
     written =
@@ -59,17 +84,14 @@ defmodule Ferricstore.Flow.Signal do
   # on its own always knows its Flow's state.
   defp known_answer(ctx, %{id: id} = attrs) when is_binary(id) do
     key = Map.get(attrs, :idempotency_key)
-    condition? = Map.get(attrs, :if_state) != nil and Map.get(attrs, :transition_to) == nil
 
-    if (is_binary(key) and key != "") or condition? do
-      with stored_flow when is_binary(stored_flow) <-
-             Router.flow_get(ctx, id, Map.get(attrs, :partition_key)) do
-        case stored_digest(ctx, attrs, key) do
-          nil ->
-            if condition? and Relay.peers() == [], do: refused_condition(stored_flow, attrs)
-
-          digest ->
-            if SignalDigest.same?(digest, attrs), do: :ok
+    if (is_binary(key) and key != "") or condition_alone?(attrs) do
+      with value when is_binary(value) <-
+             Router.flow_get(ctx, id, Map.get(attrs, :partition_key)),
+           %{} = flow <- decoded(value) do
+        case stored_digest(ctx, flow, id, key) do
+          nil -> if condition_alone?(attrs) and Relay.peers() == [], do: refused(flow, attrs)
+          digest -> if SignalDigest.same?(digest, attrs), do: :ok
         end
       else
         _missing_or_unavailable -> nil
@@ -79,18 +101,26 @@ defmodule Ferricstore.Flow.Signal do
 
   defp known_answer(_ctx, _attrs), do: nil
 
-  defp stored_digest(ctx, %{id: id} = attrs, key) when is_binary(key) and key != "" do
-    case Router.get(ctx, Keys.signal_idempotency_key(id, key, Map.get(attrs, :partition_key))) do
+  defp condition_alone?(attrs),
+    do: Map.get(attrs, :if_state) != nil and Map.get(attrs, :transition_to) == nil
+
+  # The digest is stored in the partition the Flow is in, which its id picks when
+  # nobody names one.
+  defp stored_digest(ctx, flow, id, key) when is_binary(key) and key != "" do
+    case Router.get(ctx, Keys.signal_idempotency_key(id, key, Map.get(flow, :partition_key))) do
       digest when is_binary(digest) -> digest
       _missing_or_unavailable -> nil
     end
   end
 
-  defp stored_digest(_ctx, _attrs, _key), do: nil
+  defp stored_digest(_ctx, _flow, _id, _key), do: nil
 
-  defp refused_condition(stored_flow, %{if_state: if_state}) do
-    case Ferricstore.Flow.decode_record(stored_flow) do
-      %{state: state} -> if state not in List.wrap(if_state), do: @state_mismatch
+  defp refused(%{state: state}, %{if_state: if_state}),
+    do: if(state not in List.wrap(if_state), do: @state_mismatch)
+
+  defp decoded(value) do
+    case Ferricstore.Flow.decode_record(value) do
+      %{state: _state} = flow -> flow
       _unreadable -> nil
     end
   rescue

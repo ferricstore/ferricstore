@@ -407,9 +407,18 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
               :ok
 
             parent ->
-              case flow_child_terminal_parent_next(parent, child, status, now_ms) do
+              case flow_child_terminal_parent_next(parent_state, parent, child, status, now_ms) do
                 {:ok, nil} ->
                   :ok
+
+                {:ended, next_parent} ->
+                  flow_apply_parent_update(
+                    parent_state,
+                    parent,
+                    next_parent,
+                    "child_#{status}",
+                    now_ms
+                  )
 
                 {:ok, next_parent} ->
                   with :ok <-
@@ -495,7 +504,11 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
             end
           end)
 
-        child_refs = Enum.uniq(child_refs)
+        # In the same order on every member: a map's own order may differ.
+        child_refs =
+          if feature_level_13?(state),
+            do: child_refs |> Enum.uniq() |> Enum.sort(),
+            else: Enum.uniq(child_refs)
 
         if child_refs == [] do
           :ok
@@ -656,9 +669,18 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
               :ok
 
             parent ->
-              case flow_child_terminal_parent_next(parent, child, status, now_ms) do
+              case flow_child_terminal_parent_next(parent_state, parent, child, status, now_ms) do
                 {:ok, nil} ->
                   :ok
+
+                {:ended, next_parent} ->
+                  flow_apply_parent_update(
+                    parent_state,
+                    parent,
+                    next_parent,
+                    "child_#{status}",
+                    now_ms
+                  )
 
                 {:ok, next_parent} ->
                   with :ok <-
@@ -730,7 +752,7 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
       defp flow_attrs_now_ms(%{now_ms: now_ms}), do: now_ms
       defp flow_attrs_now_ms(_attrs), do: apply_now_ms()
 
-      defp flow_child_terminal_parent_next(parent, child, status, now_ms) do
+      defp flow_child_terminal_parent_next(state, parent, child, status, now_ms) do
         child_id = Map.fetch!(child, :id)
         groups = flow_child_groups(parent)
 
@@ -741,21 +763,27 @@ defmodule Ferricstore.Raft.StateMachine.Sections.FlowTerminal do
           {group_id, group} ->
             updated_group = flow_child_group_count_terminal(group, child, status)
             resolved_group = flow_child_group_resolve(updated_group, status)
-            updated_groups = Map.put(groups, group_id, resolved_group)
-            next_state = flow_child_group_parent_state(parent, resolved_group)
 
             next =
-              parent
-              |> Map.merge(%{
-                state: next_state,
+              Map.merge(parent, %{
                 version: Map.fetch!(parent, :version) + 1,
                 updated_at_ms: now_ms,
-                child_groups: updated_groups
+                child_groups: Map.put(groups, group_id, resolved_group)
               })
-              |> flow_clear_parent_if_resolved(resolved_group, now_ms)
-              |> flow_stamp_terminal_retention(now_ms)
 
-            {:ok, next}
+            # An abandoned child may end after its parent. The group records it,
+            # and the parent stays as it ended. Releases before feature level 13
+            # moved the parent to the group's state, which opened it again.
+            if Ferricstore.Flow.LMDB.terminal_state?(Map.get(parent, :state)) and
+                 feature_level_13?(state) do
+              {:ended, next}
+            else
+              {:ok,
+               next
+               |> Map.put(:state, flow_child_group_parent_state(parent, resolved_group))
+               |> flow_clear_parent_if_resolved(resolved_group, now_ms)
+               |> flow_stamp_terminal_retention(now_ms)}
+            end
         end
       end
 

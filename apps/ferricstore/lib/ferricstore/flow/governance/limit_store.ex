@@ -134,8 +134,14 @@ defmodule Ferricstore.Flow.Governance.LimitStore do
 
         [leased, spent] = Router.flow_governance_limit_mutate_many(ctx, key, [lease, spend])
 
-        with {:ok, _lease} <- register_committed_limit(ctx, key, leased, opts) do
-          normalize_spend_result(spent, scope, shard_id, reservation_ids)
+        leased = register_committed_limit(ctx, key, leased, opts)
+
+        # Places can come back to the lease after this node read it, so the spend
+        # counts also when the full limit has no more credits to lease.
+        case {normalize_spend_result(spent, scope, shard_id, reservation_ids), leased} do
+          {{:ok, _spent} = spent, _leased} -> spent
+          {_refused, {:error, _reason} = error} -> error
+          {refused, _leased} -> refused
         end
       end
 

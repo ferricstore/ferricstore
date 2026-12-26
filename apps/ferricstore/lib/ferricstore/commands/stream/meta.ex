@@ -31,6 +31,16 @@ defmodule Ferricstore.Commands.Stream.Meta do
     end
   end
 
+  # Whether a stream may be read now. Entries outlive the type marker of a
+  # stream that expired until the sweep removes them, so whoever reads entries
+  # without looking at the marker asks this first.
+  @doc false
+  @spec read_status(binary(), binary(), map()) :: :live | :missing | {:error, term()}
+  def read_status(key, type_key, store) when is_binary(type_key) do
+    ensure_table()
+    ensure_live_status(key, type_key, store)
+  end
+
   @doc false
   @spec checked_entries(binary(), map()) :: [tuple()] | {:error, term()}
   def checked_entries(key, store) do
@@ -40,20 +50,10 @@ defmodule Ferricstore.Commands.Stream.Meta do
   @doc false
   @spec checked_entries(binary(), binary(), map()) :: [tuple()] | {:error, term()}
   def checked_entries(key, type_key, store) when is_binary(type_key) do
-    ensure_table()
-
-    case lookup_local(key, store) do
-      [entry] ->
-        case ensure_live_status(key, type_key, store) do
-          :live -> [entry]
-          :missing -> []
-          {:error, _reason} = error -> error
-        end
-
-      [] ->
-        with :ok <- ensure_missing_read_type(key, store) do
-          entries(key, store)
-        end
+    case read_status(key, type_key, store) do
+      :live -> entries(key, store)
+      :missing -> []
+      {:error, _reason} = error -> error
     end
   end
 
@@ -322,12 +322,6 @@ defmodule Ferricstore.Commands.Stream.Meta do
     else
       :live
     end
-  end
-
-  defp ensure_missing_read_type(key, store) do
-    if Ops.has_compound?(store),
-      do: TypeRegistry.command_check_type(key, :stream, store),
-      else: :ok
   end
 
   defp rebuild_entries(key, store) do

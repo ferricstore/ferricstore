@@ -645,16 +645,17 @@ defmodule Ferricstore.Flow do
               flow_terminal_many_independent(ctx, :complete, attrs_list)
 
             terminal_local_only? ->
-              ctx
-              |> Router.flow_complete_many_local(attrs_list)
-              |> maybe_return_terminal_local_items(ctx, attrs_list, return_mode)
+              Router.flow_complete_many_local(ctx, attrs_list)
 
             true ->
               Router.flow_complete_many(ctx, partition_key, attrs_list)
           end
 
+        local_return_mode = if terminal_local_only? and not independent?, do: return_mode
+
         complete_result
         |> ClaimWake.after_end(ctx, attrs_list)
+        |> maybe_return_terminal_local_items(ctx, attrs_list, local_return_mode)
         |> maybe_release_many_governance_limit(ctx, opts, length(attrs_list))
         |> maybe_return_many_ok_on_success(return_mode)
       end

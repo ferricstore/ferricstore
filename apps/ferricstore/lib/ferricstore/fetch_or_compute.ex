@@ -156,6 +156,17 @@ defmodule Ferricstore.FetchOrCompute do
   end
 
   def default_compute_timeout_ms, do: @default_compute_timeout_ms
+
+  @doc false
+  # What a client reads when `fetch_or_compute/4` answers `{:error, reason}`.
+  @spec failure_message(term()) :: binary()
+  def failure_message(reason) when is_binary(reason), do: "ERR compute failed: " <> reason
+
+  def failure_message(:timeout),
+    do: failure_message("the value was not computed in time; try again")
+
+  def failure_message(reason),
+    do: failure_message(inspect(reason, limit: 20, printable_limit: 256))
 end
 
 defmodule Ferricstore.FetchOrCompute.Worker do

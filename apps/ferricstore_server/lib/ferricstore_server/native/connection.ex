@@ -45,7 +45,8 @@ defmodule FerricstoreServer.Native.Connection do
     :native_lane_responses_budgeted,
     :native_lane_outbound_overflow,
     :native_lane_done,
-    :native_lane_done_many
+    :native_lane_done_many,
+    :native_lane_acl_settled
   ]
   @op_command_exec 0x0100
   @control_lane 0
@@ -128,6 +129,8 @@ defmodule FerricstoreServer.Native.Connection do
     lane_queued_request_bytes: %{},
     inflight_total: 0,
     lane_inflight: %{},
+    # The lanes that run a command which changes rights.
+    acl_lanes: %{},
     deferred_inflight_total: 0,
     deferred_lane_inflight: %{},
     deferred_queued_request_bytes: 0,
@@ -591,9 +594,7 @@ defmodule FerricstoreServer.Native.Connection do
 
   defp handle_acl_invalidation(state, username) do
     if Responses.acl_invalidation_affects_session?(state, username) do
-      deadline = System.monotonic_time(:millisecond) + @acl_reply_wait_ms
-      state = send_running_replies(state, MapSet.new(Map.keys(state.lane_inflight)), deadline)
-      refreshed_state = notify_acl_invalidated(state, username)
+      refreshed_state = end_session_rights(state, username)
       cleanup_connection(refreshed_state)
       state.transport.close(state.socket)
     else
@@ -601,28 +602,33 @@ defmodule FerricstoreServer.Native.Connection do
     end
   end
 
-  # A session that changes its own rights (ACL SETUSER, ACL LOAD) is told so
-  # while the command still runs. Without its reply the client cannot know
-  # whether the change was made. Each lane gets to answer what it runs now;
-  # what waits behind that is dropped with the connection.
-  defp send_running_replies(state, lanes, deadline) do
-    wait_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+  # Nothing the session has queued or running goes on under its old rights,
+  # except a command that is changing them (ACL SETUSER, ACL LOAD): without its
+  # reply the client cannot know whether the change was made.
+  defp end_session_rights(state, username) do
+    stop_requests(%{state | lanes: Map.drop(state.lanes, Map.keys(state.acl_lanes))})
+    deadline = System.monotonic_time(:millisecond) + @acl_reply_wait_ms
 
-    if MapSet.size(lanes) == 0 do
-      state
-    else
-      receive do
-        message when is_tuple(message) and elem(message, 0) in @lane_messages ->
-          case handle_lane_message(state, message) do
-            {:handled, state} ->
-              send_running_replies(state, MapSet.delete(lanes, elem(message, 1)), deadline)
+    # A reply on its own, not with those the other lanes have ready.
+    %{state | response_coalesce_max: 0}
+    |> send_acl_change_replies(deadline)
+    |> notify_acl_invalidated(username)
+  end
 
-            _overflow ->
-              state
-          end
-      after
-        wait_ms -> state
-      end
+  defp send_acl_change_replies(%{acl_lanes: lanes} = state, _deadline) when lanes == %{},
+    do: state
+
+  defp send_acl_change_replies(%{acl_lanes: lanes} = state, deadline) do
+    receive do
+      message
+      when is_tuple(message) and elem(message, 0) in @lane_messages and
+             is_map_key(lanes, elem(message, 1)) ->
+        case handle_lane_message(state, message) do
+          {:handled, state} -> send_acl_change_replies(state, deadline)
+          _overflow -> state
+        end
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> state
     end
   end
 
@@ -1952,7 +1958,7 @@ defmodule FerricstoreServer.Native.Connection do
         if Responses.acl_invalidation_affects_session?(state, username) do
           {:error,
            "ERR native connection authorization changed while waiting for lane #{lane_id}",
-           notify_acl_invalidated(state, username)}
+           end_session_rights(state, username)}
         else
           wait.(state)
         end
@@ -2380,6 +2386,12 @@ defmodule FerricstoreServer.Native.Connection do
       {:native_lane_done_many, lane_id, done_count} ->
         {:handled, finish_inflight(state, lane_id, done_count)}
 
+      {:native_lane_acl_change, lane_id} ->
+        {:handled, %{state | acl_lanes: Map.put(state.acl_lanes, lane_id, true)}}
+
+      {:native_lane_acl_settled, lane_id} ->
+        {:handled, %{state | acl_lanes: Map.delete(state.acl_lanes, lane_id)}}
+
       _other ->
         :unhandled
     end
@@ -2654,15 +2666,19 @@ defmodule FerricstoreServer.Native.Connection do
       Ferricstore.Commands.Stream.cleanup_stream_waiters(self())
       InboundBudget.release(state.resource_budget, state.inbound_buffer_token)
 
-      Enum.each(state.blocked_requests, fn {_pid, %{pid: pid}} ->
-        Process.exit(pid, :shutdown)
-      end)
-
-      Enum.each(state.lanes, fn {_lane_id, pid} -> Lane.stop(pid) end)
+      stop_requests(state)
       ConnRegistry.unregister(state.client_id, self())
     end
 
     :ok
+  end
+
+  defp stop_requests(state) do
+    Enum.each(state.blocked_requests, fn {_pid, %{pid: pid}} ->
+      Process.exit(pid, :shutdown)
+    end)
+
+    Enum.each(state.lanes, fn {_lane_id, pid} -> Lane.stop(pid) end)
   end
 
   defp cleanup_latest_connection do

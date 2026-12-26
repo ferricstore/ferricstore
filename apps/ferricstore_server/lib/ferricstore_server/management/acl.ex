@@ -1098,6 +1098,7 @@ defmodule FerricstoreServer.Management.ACL do
     case Keyword.fetch(opts, :store) do
       {:ok, %{shard_count: shard_count} = store}
       when is_integer(shard_count) and shard_count > 0 ->
+        :ok = ConnectionAuth.announce_acl_change()
         {:ok, store}
 
       _other ->

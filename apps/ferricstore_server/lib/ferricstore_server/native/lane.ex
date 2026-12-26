@@ -13,6 +13,7 @@ defmodule FerricstoreServer.Native.Lane do
   alias Ferricstore.Flow.InternalKey
   alias Ferricstore.Store.{ReadResult, Router}
   alias Ferricstore.Stream.ActivityLog, as: StreamActivityLog
+  alias FerricstoreServer.Connection.Auth
   alias FerricstoreServer.Native.{Codec, Commands, OutboundBudget, ResourceBudget}
 
   @flag_trace 0x01
@@ -125,12 +126,11 @@ defmodule FerricstoreServer.Native.Lane do
   def loop(owner, lane_id, command_state) do
     receive do
       {:native_lane_frame, frame} ->
-        execute_and_send_frame(owner, lane_id, frame, command_state)
-
+        command_state = execute_and_send_frame(owner, lane_id, frame, command_state)
         loop(owner, lane_id, command_state)
 
       {:native_lane_frames, frames} ->
-        execute_and_send_frames(owner, lane_id, frames, command_state)
+        command_state = execute_and_send_frames(owner, lane_id, frames, command_state)
         loop(owner, lane_id, command_state)
 
       {:native_lane_command_state, command_state} ->
@@ -152,6 +152,7 @@ defmodule FerricstoreServer.Native.Lane do
     case ResourceBudget.acquire(budget, :lanes, self(), 1) do
       {:ok, token} ->
         send(starter, {:native_lane_started, start_ref, self()})
+        Auth.announce_acl_changes_to(owner, {:native_lane_acl_change, lane_id})
 
         try do
           loop(owner, lane_id, command_state)
@@ -187,11 +188,26 @@ defmodule FerricstoreServer.Native.Lane do
           )
         end
     end
+
+    settle_acl_change(owner, lane_id, command_state)
+  end
+
+  # A command that changes rights is answered apart from what follows it, which
+  # must not run under the old ones. The connection hears that the answer is out:
+  # it closes when the change concerns its session.
+  defp settle_acl_change(owner, lane_id, command_state) do
+    if Auth.acl_change_announced?() do
+      Auth.settle_acl_change()
+      send(owner, {:native_lane_acl_settled, lane_id})
+      Auth.refresh_acl_session(command_state)
+    else
+      command_state
+    end
   end
 
   defp execute_and_send_frames(owner, lane_id, frames, command_state) do
     if Enum.any?(frames, &streamed_response_frame?/1) do
-      Enum.each(frames, &execute_and_send_frame(owner, lane_id, &1, command_state))
+      Enum.reduce(frames, command_state, &execute_and_send_frame(owner, lane_id, &1, &2))
     else
       {frames, request_bytes} = take_frames_accounting(frames)
       execute_and_send_frame_batch(owner, lane_id, frames, request_bytes, command_state)
@@ -206,7 +222,7 @@ defmodule FerricstoreServer.Native.Lane do
         with_execution_slot(command_state, fn -> execute_frames(frames, command_state) end)
       end
 
-    {responses, done_count} =
+    {responses, done_count, rest} =
       case result do
         {:ok, result} ->
           result
@@ -217,7 +233,7 @@ defmodule FerricstoreServer.Native.Lane do
             |> Enum.reject(&frame_no_reply?/1)
             |> Enum.map(&execution_budget_error_response(&1, command_state, reason))
 
-          {responses, length(frames)}
+          {responses, length(frames), []}
       end
 
     case responses do
@@ -227,6 +243,12 @@ defmodule FerricstoreServer.Native.Lane do
       _ ->
         send_lane_responses(owner, lane_id, responses, done_count, request_bytes, command_state)
     end
+
+    command_state = settle_acl_change(owner, lane_id, command_state)
+
+    if rest == [],
+      do: command_state,
+      else: execute_and_send_frame_batch(owner, lane_id, rest, 0, command_state)
   end
 
   defp take_frames_accounting(frames) do
@@ -307,26 +329,36 @@ defmodule FerricstoreServer.Native.Lane do
     do: send(owner, {:native_lane_done_many, lane_id, done_count, request_bytes})
 
   defp execute_frames_with_individual_slots(frames, command_state) do
-    {responses, done_count} =
-      Enum.reduce(frames, {[], 0}, fn frame, {responses, done_count} ->
-        case with_frame_slot(command_state, frame, fn -> execute_frame(frame, command_state) end) do
-          {:ok, :noreply} ->
-            {responses, done_count + 1}
+    execute_frames_in_order(frames, fn frame ->
+      case with_frame_slot(command_state, frame, fn -> execute_frame(frame, command_state) end) do
+        {:ok, response} ->
+          response
 
-          {:ok, iodata} ->
-            {[iodata | responses], done_count + 1}
+        {:error, reason} ->
+          if frame_no_reply?(frame),
+            do: :noreply,
+            else: execution_budget_error_response(frame, command_state, reason)
+      end
+    end)
+  end
 
-          {:error, reason} ->
-            if frame_no_reply?(frame) do
-              {responses, done_count + 1}
-            else
-              response = execution_budget_error_response(frame, command_state, reason)
-              {[response | responses], done_count + 1}
-            end
-        end
-      end)
+  # The responses, how many frames ran, and the frames that did not: those behind
+  # one that changed rights.
+  defp execute_frames_in_order(frames, execute, responses \\ [], done_count \\ 0)
 
-    {Enum.reverse(responses), done_count}
+  defp execute_frames_in_order([], _execute, responses, done_count),
+    do: {Enum.reverse(responses), done_count, []}
+
+  defp execute_frames_in_order([frame | rest], execute, responses, done_count) do
+    responses =
+      case execute.(frame) do
+        :noreply -> responses
+        iodata -> [iodata | responses]
+      end
+
+    if Auth.acl_change_announced?(),
+      do: {Enum.reverse(responses), done_count + 1, rest},
+      else: execute_frames_in_order(rest, execute, responses, done_count + 1)
   end
 
   defp with_frame_slot(command_state, frame, fun) do
@@ -400,52 +432,43 @@ defmodule FerricstoreServer.Native.Lane do
   defp execute_frames(frames, command_state) do
     case try_compact_set_pipeline_batch(frames, command_state) do
       {:ok, responses} ->
-        {responses, length(frames)}
+        {responses, length(frames), []}
 
       :fallback ->
         case try_compact_stream_append_pipeline_batch(frames, command_state) do
           {:ok, responses} ->
-            {responses, length(frames)}
+            {responses, length(frames), []}
 
           :fallback ->
             case try_compact_data_write_pipeline_batch(frames, command_state) do
               {:ok, responses} ->
-                {responses, length(frames)}
+                {responses, length(frames), []}
 
               :fallback ->
                 case try_compact_mget_batch(frames, command_state) do
                   {:ok, responses} ->
-                    {responses, length(frames)}
+                    {responses, length(frames), []}
 
                   :fallback ->
                     case try_plain_get_batch(frames, command_state) do
                       {:ok, responses} ->
-                        {responses, length(frames)}
+                        {responses, length(frames), []}
 
                       :fallback ->
                         case try_plain_stream_append_batch(frames, command_state) do
                           {:ok, responses} ->
-                            {responses, length(frames)}
+                            {responses, length(frames), []}
 
                           :fallback ->
                             case try_plain_set_batch(frames, command_state) do
                               {:ok, responses} ->
-                                {responses, length(frames)}
+                                {responses, length(frames), []}
 
                               :fallback ->
-                                {responses, done_count} =
-                                  Enum.reduce(
-                                    frames,
-                                    {[], 0},
-                                    fn frame, {responses, done_count} ->
-                                      case execute_frame(frame, command_state) do
-                                        :noreply -> {responses, done_count + 1}
-                                        iodata -> {[iodata | responses], done_count + 1}
-                                      end
-                                    end
-                                  )
-
-                                {Enum.reverse(responses), done_count}
+                                execute_frames_in_order(
+                                  frames,
+                                  &execute_frame(&1, command_state)
+                                )
                             end
                         end
                     end

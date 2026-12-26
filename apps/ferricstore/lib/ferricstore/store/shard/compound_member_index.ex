@@ -990,6 +990,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         {:ok, []}
 
       tid ->
+        reader = hot_stream_reader(keydir)
         requested = min(count, max(total - start, 0))
 
         if requested == 0 do
@@ -999,15 +1000,15 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
           cond do
             requested >= @stream_select_min_count and start == 0 ->
-              select_hot_stream_page_once(tid, keydir, prefix, 0, requested)
+              select_hot_stream_page_once(tid, reader, prefix, 0, requested)
 
             requested >= @stream_select_min_count and tail == 0 ->
-              select_hot_stream_reverse_tail(tid, keydir, prefix, requested)
+              select_hot_stream_reverse_tail(tid, reader, prefix, requested)
 
             start <= tail ->
               case collect_hot_stream_slice(
                      tid,
-                     keydir,
+                     reader,
                      prefix,
                      :ets.next_lookup(tid, {prefix, {-1, -1}}),
                      :forward,
@@ -1025,7 +1026,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
             true ->
               case collect_hot_stream_slice(
                      tid,
-                     keydir,
+                     reader,
                      prefix,
                      :ets.prev_lookup(tid, {prefix <> <<0>>, <<>>}),
                      :backward,
@@ -1121,9 +1122,10 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         :unavailable
 
       tid ->
+        reader = hot_stream_reader(keydir)
         first = stream_page_start_lookup(tid, prefix, cursor)
 
-        case collect_hot_stream_page(tid, keydir, prefix, first, count, [], nil) do
+        case collect_hot_stream_page(tid, reader, prefix, first, count, [], nil) do
           {:ok, entries, last_inspected, next_key} ->
             next_cursor = scan_page_next_cursor(prefix, last_inspected, next_key)
             {:ok, {next_cursor, Enum.reverse(entries)}}
@@ -1157,12 +1159,14 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         :unavailable
 
       tid ->
+        reader = hot_stream_reader(keydir)
+
         if count >= @stream_select_min_count do
-          select_hot_stream_page_once(tid, keydir, prefix, cursor, count)
+          select_hot_stream_page_once(tid, reader, prefix, cursor, count)
         else
           first = stream_page_start_lookup(tid, prefix, cursor)
 
-          case collect_hot_stream_page_once(tid, keydir, prefix, first, count, []) do
+          case collect_hot_stream_page_once(tid, reader, prefix, first, count, []) do
             {:ok, entries} -> {:ok, Enum.reverse(entries)}
             :fallback -> :fallback
           end
@@ -1181,7 +1185,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
   defp stream_page_start_lookup(tid, prefix, {:after, {ms, seq}}),
     do: :ets.next_lookup(tid, {prefix, {ms, seq}})
 
-  defp select_hot_stream_page_once(table, keydir, prefix, cursor, count) do
+  defp select_hot_stream_page_once(table, reader, prefix, cursor, count) do
     case stream_select_match_spec(prefix, cursor) do
       :fallback ->
         :fallback
@@ -1189,11 +1193,11 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
       match_spec ->
         table
         |> :ets.select(match_spec, min(count, @stream_select_batch_max))
-        |> collect_selected_hot_stream_rows(keydir, prefix, count, [], :input)
+        |> collect_selected_hot_stream_rows(reader, prefix, count, [], :input)
     end
   end
 
-  defp select_hot_stream_reverse_tail(table, keydir, prefix, count) do
+  defp select_hot_stream_reverse_tail(table, reader, prefix, count) do
     result =
       :ets.select_reverse(
         table,
@@ -1201,7 +1205,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         min(count, @stream_select_batch_max)
       )
 
-    collect_selected_hot_stream_rows(result, keydir, prefix, count, [], :reverse_input)
+    collect_selected_hot_stream_rows(result, reader, prefix, count, [], :reverse_input)
   end
 
   defp stream_select_match_spec(prefix, 0) do
@@ -1218,7 +1222,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_selected_hot_stream_rows(
          :"$end_of_table",
-         _keydir,
+         _reader,
          _prefix,
          _remaining,
          acc,
@@ -1228,13 +1232,13 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_selected_hot_stream_rows(
          {rows, continuation},
-         keydir,
+         reader,
          prefix,
          remaining,
          acc,
          output_order
        ) do
-    case collect_selected_hot_stream_batch(rows, keydir, prefix, remaining, acc) do
+    case collect_selected_hot_stream_batch(rows, reader, prefix, remaining, acc) do
       {:done, acc} ->
         {:ok, order_selected_hot_stream_rows(acc, output_order)}
 
@@ -1242,7 +1246,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         continuation
         |> :ets.select()
         |> collect_selected_hot_stream_rows(
-          keydir,
+          reader,
           prefix,
           remaining,
           acc,
@@ -1254,33 +1258,33 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
     end
   end
 
-  defp collect_selected_hot_stream_batch(_rows, _keydir, _prefix, 0, acc),
+  defp collect_selected_hot_stream_batch(_rows, _reader, _prefix, 0, acc),
     do: {:done, acc}
 
-  defp collect_selected_hot_stream_batch([], _keydir, _prefix, remaining, acc),
+  defp collect_selected_hot_stream_batch([], _reader, _prefix, remaining, acc),
     do: {:more, remaining, acc}
 
   defp collect_selected_hot_stream_batch(
          [compound_key | rows],
-         keydir,
+         reader,
          prefix,
          remaining,
          acc
        ) do
-    case hot_stream_value(keydir, compound_key) do
+    case hot_stream_value(reader, compound_key) do
       {:ok, value} ->
         entry = {member_from_key(compound_key, prefix), value}
 
         collect_selected_hot_stream_batch(
           rows,
-          keydir,
+          reader,
           prefix,
           remaining - 1,
           [entry | acc]
         )
 
       :miss ->
-        collect_selected_hot_stream_batch(rows, keydir, prefix, remaining, acc)
+        collect_selected_hot_stream_batch(rows, reader, prefix, remaining, acc)
 
       :fallback ->
         :fallback
@@ -1536,7 +1540,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_slice(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          _next_lookup,
          _direction,
@@ -1548,7 +1552,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_slice(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          :"$end_of_table",
          _direction,
@@ -1560,7 +1564,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_slice(
          table,
-         keydir,
+         reader,
          prefix,
          {{prefix, _member} = index_key, [{index_key, compound_key}]},
          direction,
@@ -1568,14 +1572,14 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
          remaining,
          entries
        ) do
-    case hot_stream_value(keydir, compound_key) do
+    case hot_stream_value(reader, compound_key) do
       {:ok, value} ->
         if skip > 0 do
           next_lookup = row_slice_next_lookup(table, index_key, direction)
 
           collect_hot_stream_slice(
             table,
-            keydir,
+            reader,
             prefix,
             next_lookup,
             direction,
@@ -1593,7 +1597,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
             collect_hot_stream_slice(
               table,
-              keydir,
+              reader,
               prefix,
               next_lookup,
               direction,
@@ -1609,7 +1613,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
         collect_hot_stream_slice(
           table,
-          keydir,
+          reader,
           prefix,
           next_lookup,
           direction,
@@ -1625,7 +1629,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_slice(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          {_other_key, _objects},
          _direction,
@@ -1965,7 +1969,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          next_lookup,
          0,
@@ -1976,7 +1980,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          :"$end_of_table",
          _remaining,
@@ -1987,7 +1991,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page(
          table,
-         keydir,
+         reader,
          prefix,
          {{prefix, _member} = index_key, [{index_key, compound_key}]},
          remaining,
@@ -1997,11 +2001,11 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
     next_lookup = :ets.next_lookup(table, index_key)
     external_member = member_from_key(compound_key, prefix)
 
-    case hot_stream_value(keydir, compound_key) do
+    case hot_stream_value(reader, compound_key) do
       {:ok, value} ->
         collect_hot_stream_page(
           table,
-          keydir,
+          reader,
           prefix,
           next_lookup,
           remaining - 1,
@@ -2012,7 +2016,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
       :miss ->
         collect_hot_stream_page(
           table,
-          keydir,
+          reader,
           prefix,
           next_lookup,
           remaining,
@@ -2027,7 +2031,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          {other_key, _objects},
          _remaining,
@@ -2038,7 +2042,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page_once(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          _next_lookup,
          0,
@@ -2048,7 +2052,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page_once(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          :"$end_of_table",
          _remaining,
@@ -2058,13 +2062,13 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page_once(
          table,
-         keydir,
+         reader,
          prefix,
          {{prefix, _member} = index_key, [{index_key, compound_key}]},
          remaining,
          entries
        ) do
-    case hot_stream_value(keydir, compound_key) do
+    case hot_stream_value(reader, compound_key) do
       {:ok, value} ->
         external_member = member_from_key(compound_key, prefix)
         entries = [{external_member, value} | entries]
@@ -2074,7 +2078,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
         else
           collect_hot_stream_page_once(
             table,
-            keydir,
+            reader,
             prefix,
             :ets.next_lookup(table, index_key),
             remaining - 1,
@@ -2085,7 +2089,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
       :miss ->
         collect_hot_stream_page_once(
           table,
-          keydir,
+          reader,
           prefix,
           :ets.next_lookup(table, index_key),
           remaining,
@@ -2099,7 +2103,7 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
 
   defp collect_hot_stream_page_once(
          _table,
-         _keydir,
+         _reader,
          _prefix,
          {_other_key, _objects},
          _remaining,
@@ -2107,16 +2111,31 @@ defmodule Ferricstore.Store.Shard.CompoundMemberIndex do
        ),
        do: {:ok, entries}
 
-  # Stream entries are persisted as binary field blobs without member TTLs.
-  # Reading only the value avoids copying the seven-element keydir row for
-  # every range item; nil still identifies a cold value and preserves fallback.
-  defp hot_stream_value(keydir, compound_key) do
-    case :ets.lookup_element(keydir, compound_key, 2, :missing) do
-      :missing -> :miss
-      nil -> :fallback
-      value -> {:ok, value}
+  # EXPIRE stores the key's TTL on every entry of a stream, and entries that
+  # expired stay until the sweep takes them, also when the stream has been
+  # written again meanwhile. nil is a cold value: the caller falls back, as it
+  # does where the clock cannot be trusted to call the entry expired.
+  defp hot_stream_value({keydir, expiry_context}, compound_key) do
+    case :ets.lookup(keydir, compound_key) do
+      [{_key, nil, _expire_at_ms, _lfu, _file_id, _offset, _value_size}] ->
+        :fallback
+
+      [{_key, value, 0, _lfu, _file_id, _offset, _value_size}] ->
+        {:ok, value}
+
+      [{_key, value, expire_at_ms, _lfu, _file_id, _offset, _value_size}] ->
+        case ExpiryContext.classify(expiry_context, expire_at_ms) do
+          :live -> {:ok, value}
+          :expired -> :miss
+          {:unsafe, _reason} -> :fallback
+        end
+
+      [] ->
+        :miss
     end
   end
+
+  defp hot_stream_reader(keydir), do: {keydir, ExpiryContext.capture()}
 
   defp lookup_key(:"$end_of_table"), do: :"$end_of_table"
   defp lookup_key({key, _objects}), do: key

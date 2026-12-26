@@ -23,13 +23,17 @@ Flow claims and limits:
   refused with places free. Places other shards hold and do not use are given
   to whoever asks from level 13.
 - A claim that already took some Flows returns them when a later part of it is
-  refused. They ran until their lease ended, and no worker knew of them.
+  refused or its outcome is unknown. They ran until their lease ended, and no
+  worker knew of them. Under a running limit an unknown outcome is still
+  reported, as that part may have taken places.
+- A claim whose lease ends before the claim itself is done returns each Flow
+  once, with the lease that counts. It returned the same Flow several times.
 - A waiting claim (`FLOW.CLAIM_DUE ... BLOCK`) wakes for every way a Flow gets
   ready: transitions, signals, rewinds, pipelines, spawned children, a parent
   whose last child ended, and a lease that ran out. Only creates, retries and
   `RUN_AT` woke it before; with `BLOCK 0` it could wait without end.
-- A claim that waits behind a FIFO line or a full limit looks again every 100
-  ms, where it had retried hundreds of times a second.
+- Claims that wait behind a FIFO line or a full limit look again every 100 ms,
+  one of them at a time, where each had retried hundreds of times a second.
 - A governance refusal, such as `GOVERNANCE_LIMIT_EXCEEDED`, no longer has the
   keys `code`, `retryable` and `safe_to_retry` twice in its reply. SDKs refused
   to decode it and reported a broken connection.
@@ -37,31 +41,43 @@ Flow claims and limits:
 Flow commands:
 
 - `FLOW.SIGNAL` with `IF_STATE` and no `TRANSITION_TO` is refused for a Flow in
-  another state. The condition was ignored. In a cluster this needs level 13.
+  another state, also behind other signals of one pipeline. The condition was
+  ignored. In a cluster this needs level 13.
 - A repeated signal with the same `IDEMPOTENCY_KEY` answers OK again at every
   feature level.
 - `VALUE_MAX_BYTES` works in `FLOW.GET` and `FLOW.CLAIM_DUE`: a named value over
   it is left out, and the reply names it in `value_omitted` with its size in
   `value_sizes`. The option was ignored, and unknown in the text form.
-- `FLOW.POLICY.SET` takes `retention_ttl_ms`, `history_max_events` and
-  `history_hot_max_events` beside `retention`, and refuses a name that no policy
-  has. Such names were dropped in silence, and the native `retention`,
-  `governance` and `version` fields were refused.
+- `FLOW.POLICY.SET` takes `retention_ttl_ms` and `history_max_events` beside
+  `retention`, and refuses a name that no policy has and
+  `history_hot_max_events`, which is internal. Such names were dropped in
+  silence, and the native `retention`, `governance` and `version` fields were
+  refused.
 - An approval that nobody decided in time reads as `expired`, in the lists and
-  counts too. It stayed `pending`.
+  counts too, and keeps the time it expired at when somebody decides it late. It
+  stayed `pending`.
 - A parent that spawns children with `WAIT none` can be claimed in its `SUCCESS`
   state (level 13). It had no due time, so no worker got it.
 - A finished group of children cancels its own remaining children only, not
   those of the parent's other groups (level 13).
 - A spawn that ends its own parent tells the grandparent and cancels the
   children of the parent's earlier spawns.
+- A child that ends after its parent leaves the parent as it ended (level 13).
+  It moved a completed parent back to its waiting state.
+- `FLOW.SPAWN_CHILDREN` refuses `running` as a state for the parent, as every
+  other command does.
 
 Other commands:
 
 - `XREAD BLOCK` from `$` returns the entry that ends its wait. It read `$` again
   after the entry arrived, and waited on.
+- `XRANGE`, `XREVRANGE` and `XREAD` no longer return the entries of a stream that
+  expired. Until the clean-up removed them they came back, also in a new
+  stream under the same key.
 - `ACL SETUSER` and `ACL LOAD` answer before they close the connections whose
-  rights changed. A client that changed its own rights lost the reply.
+  rights changed. A client that changed its own rights lost the reply. What
+  such a connection had sent and the server had not started runs with the new
+  rights, or not at all.
 - `LOCK`, `EXTEND`, `RATELIMIT.ADD`, `FETCH_OR_COMPUTE` and the other typed
   native commands read numbers sent as text (`"1000"`), as `EXPIRE` does.
 - `FERRICSTORE.HOTNESS WINDOW <seconds>` counts the reads of about the last

@@ -5811,6 +5811,16 @@ defmodule FerricstoreServer.Native.CommandsTest do
              )
   end
 
+  test "a value that nobody computed in time is an error in words" do
+    payload = %{"key" => "native:compute:#{System.unique_integer([:positive])}", "ttl_ms" => 100}
+    # The other caller keeps the lease and never answers.
+    assert {:ok, ["compute", _hint, _token], _state} =
+             Commands.execute(@op_fetch_or_compute, payload, state())
+
+    assert {:error, "ERR compute failed: the value was not computed in time; try again", _state} =
+             Commands.execute(@op_fetch_or_compute, payload, state())
+  end
+
   test "typed commands read a number that a client sent as text" do
     key = "native:text-number:#{System.unique_integer([:positive])}"
     execute = fn opcode, payload -> Commands.execute(opcode, payload, state()) end
