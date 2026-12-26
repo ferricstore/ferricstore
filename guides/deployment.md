@@ -740,6 +740,9 @@ shard_0: 2
       as `completed`) counts as finished for its own parent, and cancels the
       children of its earlier spawns. The children it just made run on, at
       every level.
+    - A child that ends after its parent is counted in its group and leaves the
+      parent as it ended. Below level 13 it moves the parent to the group's
+      state, which opens a completed parent again.
 - Raising is safe to repeat, including after a partial failure.
 - Levels never go down. Do not downgrade a node below the active level.
 - Once a level is active, a node whose release does not support it cannot join.

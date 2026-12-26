@@ -126,7 +126,10 @@ defmodule Ferricstore.Cluster.FeatureLevel do
   #     it. A parent that spawns children nobody waits for is due in its new
   #     state, and progress in one group of children no longer cancels the
   #     children of another; older releases leave the parent without a due
-  #     time and cancel them.
+  #     time and cancel them. A child that ends after its parent leaves the
+  #     parent as it ended, where older releases open it again, and the
+  #     children an ending parent cancels are cancelled in the order of their
+  #     ids on every member.
   @supported 13
   @prefix ServerCatalog.root_prefix() <> "feature-level:"
   @marker "1"

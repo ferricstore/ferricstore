@@ -2,6 +2,8 @@ defmodule FerricstoreServer.Native.LaneTest do
   use ExUnit.Case, async: false
   @moduletag :global_state
 
+  alias FerricstoreServer.Acl
+  alias FerricstoreServer.Connection.Auth
   alias FerricstoreServer.Native.{Codec, Lane, OutboundBudget, ResourceBudget}
 
   @op_pipeline 0x000E
@@ -117,6 +119,49 @@ defmodule FerricstoreServer.Native.LaneTest do
 
     assert {:ok, replacement} = Lane.start_link(self(), 1002, command_state)
     Lane.stop(replacement)
+  end
+
+  test "what a lane runs behind a change of its user's rights has the new rights" do
+    username = "lane-rights-#{System.unique_integer([:positive])}"
+    assert :ok = Acl.set_user(username, ["on", "nopass", "+@all", "~*"])
+    key = "native:lane:rights:#{username}"
+
+    on_exit(fn ->
+      Acl.del_user(username)
+      FerricStore.del(key)
+    end)
+
+    state =
+      Map.merge(command_state(), %{
+        client_id: 1,
+        peer: {{127, 0, 0, 1}, 1},
+        username: username,
+        acl_cache: Auth.build_acl_cache(username)
+      })
+
+    {:ok, lane} = Lane.start_link(self(), @lane_id, state)
+
+    Lane.enqueue_many(lane, [
+      command_exec_frame(1, "SET", [key, "before"]),
+      command_exec_frame(2, "ACL", ["SETUSER", username, "-set"]),
+      command_exec_frame(3, "SET", [key, "behind"])
+    ])
+
+    Lane.enqueue(lane, command_exec_frame(4, "SET", [key, "later"]))
+
+    # The connection hears of the change before it happens, and gets the answers
+    # up to it apart from the rest.
+    assert_receive {:native_lane_acl_change, @lane_id}, @receive_timeout
+    assert_receive {:native_lane_responses, @lane_id, [first, second], 2}, @receive_timeout
+    assert [1, 2] = Enum.map([first, second], &response_request_id/1)
+    assert_receive {:native_lane_acl_settled, @lane_id}, @receive_timeout
+
+    assert_receive {:native_lane_responses, @lane_id, [behind], 1}, @receive_timeout
+    assert IO.iodata_to_binary(behind) =~ "NOPERM"
+    assert_receive {:native_lane_response, @lane_id, later}, @receive_timeout
+    assert IO.iodata_to_binary(later) =~ "NOPERM"
+    assert {:ok, "before"} = FerricStore.get(key)
+    Lane.stop(lane)
   end
 
   test "lane reports resource governor failure instead of polling forever" do
@@ -922,6 +967,11 @@ defmodule FerricstoreServer.Native.LaneTest do
   defp command_exec_xadd_frame(request_id, args) do
     {@lane_id, @op_command_exec, request_id, 0,
      Codec.encode_value(%{"command" => "XADD", "args" => args})}
+  end
+
+  defp command_exec_frame(request_id, command, args) do
+    body = Codec.encode_value(%{"command" => command, "args" => args})
+    {@lane_id, @op_command_exec, request_id, 0, body}
   end
 
   defp get_frame(request_id, key) do

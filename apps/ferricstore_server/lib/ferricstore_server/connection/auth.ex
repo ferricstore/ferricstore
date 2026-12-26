@@ -17,6 +17,9 @@ defmodule FerricstoreServer.Connection.Auth do
   @global_keyspace_enumeration_commands ~w(KEYS SCAN RANDOMKEY DBSIZE)
   @acl_subcommands ~w(CAT DELUSER DRYRUN GENPASS GETUSER LIST LOAD LOG SAVE SETUSER WHOAMI)
 
+  @acl_change_listener {__MODULE__, :acl_change_listener}
+  @acl_change_announced {__MODULE__, :acl_change_announced}
+
   @spec acl_projector_scope() :: atom()
   def acl_projector_scope, do: @acl_projector_scope
 
@@ -477,6 +480,38 @@ defmodule FerricstoreServer.Connection.Auth do
 
   def maybe_refresh_acl_cache(state, invalidated_username) do
     if invalidated_username == state.username, do: refresh_acl_session(state), else: state
+  end
+
+  @doc false
+  # Tells `pid` before a command of this process changes rights, as the change
+  # reaches the sessions it concerns while that command still runs.
+  @spec announce_acl_changes_to(pid(), term()) :: :ok
+  def announce_acl_changes_to(pid, message) when is_pid(pid) do
+    Process.put(@acl_change_listener, {pid, message})
+    :ok
+  end
+
+  @doc false
+  @spec announce_acl_change() :: :ok
+  def announce_acl_change do
+    with {pid, message} <- Process.get(@acl_change_listener) do
+      Process.put(@acl_change_announced, true)
+      send(pid, message)
+    end
+
+    :ok
+  end
+
+  @doc false
+  # Whether a command of this process announced a change it did not settle yet.
+  @spec acl_change_announced?() :: boolean()
+  def acl_change_announced?, do: Process.get(@acl_change_announced, false)
+
+  @doc false
+  @spec settle_acl_change() :: :ok
+  def settle_acl_change do
+    Process.delete(@acl_change_announced)
+    :ok
   end
 
   @spec refresh_acl_session(map()) :: map()

@@ -334,7 +334,7 @@ defmodule Ferricstore.Commands.Native do
           {:hit, v} -> ["hit", v]
           {:compute, ch, token} -> ["compute", ch, token]
           {:ok, v} -> ["hit", v]
-          {:error, reason} -> fetch_or_compute_error(reason)
+          {:error, reason} -> {:error, Ferricstore.FetchOrCompute.failure_message(reason)}
         end
 
       _ ->
@@ -352,18 +352,9 @@ defmodule Ferricstore.Commands.Native do
       {:hit, v} -> ["hit", v]
       {:compute, ch, token} -> ["compute", ch, token]
       {:ok, v} -> ["hit", v]
-      {:error, reason} -> fetch_or_compute_error(reason)
+      {:error, reason} -> {:error, Ferricstore.FetchOrCompute.failure_message(reason)}
     end
   end
-
-  defp fetch_or_compute_error(reason) when is_binary(reason),
-    do: {:error, "ERR compute failed: " <> reason}
-
-  defp fetch_or_compute_error(:timeout),
-    do: {:error, "ERR compute failed: the value was not computed in time; try again"}
-
-  defp fetch_or_compute_error(reason),
-    do: {:error, "ERR compute failed: " <> inspect(reason, limit: 20, printable_limit: 256)}
 
   defp fetch_or_compute_ctx(store), do: command_instance_ctx(store)
 

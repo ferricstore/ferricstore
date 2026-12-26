@@ -127,6 +127,52 @@ defmodule Ferricstore.Flow.ChildrenParentClosedTest do
     assert %{state: "queued"} = flow(open)
   end
 
+  test "a child that ends after its parent does not open the parent again" do
+    parent = new_flow("p")
+    group = [wait: :all, wait_state: "waiting", exhaust_to: to("all_done")]
+    late = spawn_children(parent, 2, [on_parent_closed: :abandon_children] ++ group)
+
+    assert :ok =
+             FerricStore.flow_cancel(parent,
+               fencing_token: flow(parent).fencing_token,
+               partition_key: @partition
+             )
+
+    Enum.each(late, &complete/1)
+    assert %{state: "cancelled", next_run_at_ms: nil} = flow(parent)
+  end
+
+  test "a child that ends after its parent leaves the children of the last spawn" do
+    parent = new_flow("p")
+    group = [wait: :all, wait_state: "waiting", exhaust_to: to("all_done")]
+    [late] = spawn_children(parent, 1, [on_parent_closed: :abandon_children] ++ group)
+    [last] = spawn_children(parent, 1, exhaust_to: to("completed"))
+    assert %{state: "completed"} = flow(parent)
+
+    complete(late)
+    assert %{state: "completed"} = flow(parent)
+    assert %{state: "queued"} = flow(last)
+  end
+
+  test "a group moves its parent into any state but running" do
+    parent = new_flow("p")
+    waiting = [wait: :all, wait_state: "waiting", exhaust_to: to("done")]
+
+    for opts <- [
+          [exhaust_to: to("running")],
+          [exhaust_to: %{success: "done", failure: "running"}],
+          Keyword.put(waiting, :wait_state, "running")
+        ] do
+      children = [%{id: unique("c"), type: "none"}]
+      group = [group_id: "g", wait: :none, partition_key: @partition, fencing_token: 0]
+
+      assert {:error, "ERR flow running state is only entered by FLOW.CLAIM_DUE"} =
+               FerricStore.flow_spawn_children(parent, children, Keyword.merge(group, opts))
+    end
+
+    assert %{state: "queued"} = flow(parent)
+  end
+
   defp parent_with_children(success, opts \\ []) do
     parent = new_flow("p")
     {parent, spawn_children(parent, 1, [exhaust_to: to(success)] ++ opts)}

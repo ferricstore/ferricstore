@@ -23,6 +23,7 @@ defmodule Ferricstore.Flow.ClaimWaiterScheduler do
   # What is already due when a claim starts to wait was refused by that claim just
   # before, such as a Flow behind another in a FIFO state, or a running one it does
   # not take over: look again after a pause, as looking at once would never end.
+  # Claims that wait for the same look again together, one of them each time.
   @refused_retry_ms 100
 
   @doc false
@@ -108,11 +109,9 @@ defmodule Ferricstore.Flow.ClaimWaiterScheduler do
   defp schedule_lease_end(ctx, type, state_filter, priority, partition_filter, schedule) do
     case earliest_lease_end(ctx, type, priority, partition_filter) do
       lease_end_ms when is_integer(lease_end_ms) ->
-        wake_at_ms = after_refusal(lease_end_ms)
-
         for state <- notify_states(state_filter),
             partition_key <- notify_partitions(partition_filter) do
-          schedule.(type, state, priority, partition_key, wake_at_ms, 1)
+          schedule_wake(schedule, {type, state, priority, partition_key}, lease_end_ms)
         end
 
         :ok
@@ -126,8 +125,16 @@ defmodule Ferricstore.Flow.ClaimWaiterScheduler do
     _kind, _reason -> :ok
   end
 
-  defp after_refusal(due_at_ms),
-    do: max(due_at_ms, Ferricstore.CommandTime.now_ms() + @refused_retry_ms)
+  defp schedule_wake(schedule, {type, state, priority, partition_key}, due_at_ms) do
+    now_ms = Ferricstore.CommandTime.now_ms()
+
+    if due_at_ms > now_ms do
+      schedule.(type, state, priority, partition_key, due_at_ms, 1)
+    else
+      retry_at_ms = (div(now_ms, @refused_retry_ms) + 1) * @refused_retry_ms
+      ClaimWaiters.schedule_ready_once(type, state, priority, partition_key, retry_at_ms, 1)
+    end
+  end
 
   defp earliest_lease_end(ctx, type, priority, partition_filter) do
     case schedule_partitions(partition_filter) do
@@ -193,11 +200,9 @@ defmodule Ferricstore.Flow.ClaimWaiterScheduler do
            hot_due_matchers(type, state_filter, priority_filter, partition_filter),
          {:ok, score} when is_float(score) <-
            Router.flow_earliest_due_score(ctx, prefixes, needles, suffixes) do
-      due_at = after_refusal(round(score))
-
       for state <- notify_states(state_filter),
           partition_key <- notify_partitions(partition_filter) do
-        schedule.(type, state, priority_filter, partition_key, due_at, 1)
+        schedule_wake(schedule, {type, state, priority_filter, partition_key}, round(score))
       end
 
       :ok
@@ -640,8 +645,7 @@ defmodule Ferricstore.Flow.ClaimWaiterScheduler do
 
     case Router.flow_index_rank_range(ctx, key, 0, 0, false) do
       {:ok, [{_id, score}]} ->
-        due_at_ms = after_refusal(round(score))
-        schedule.(type, state, priority, partition_key, due_at_ms, 1)
+        schedule_wake(schedule, {type, state, priority, partition_key}, round(score))
 
       _other ->
         :ok

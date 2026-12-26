@@ -116,6 +116,47 @@ defmodule Ferricstore.Flow.RunningLimitTest do
     assert {:error, %{free: 0, limit: 2}} = claim(type, "a", 1)
   end
 
+  test "a refusal after the policy lowered the limit counts no places above it" do
+    type = governed_type(5)
+    create(type, 9)
+    assert {:ok, [first, second, third | _]} = claim(type, "a", 5)
+    for record <- [first, second, third], do: assert(:ok = complete(record))
+
+    # Two Flows run, and the lease holds three idle places the limit has no more.
+    set_limit(type, 2)
+    assert {:error, %{free: 0, limit: 2, requested: 4}} = claim(type, "a", 4)
+    assert {:error, %{free: 0, limit: 2}} = claim(type, other_worker("a"), 4)
+
+    set_limit(type, 4)
+    assert {:error, %{free: 2, limit: 4}} = claim(type, "a", 3)
+    assert {:ok, [_, _]} = claim(type, "a", 2)
+  end
+
+  test "a spend counts although the lease sent with it is refused" do
+    scope = unique_flow_id("limit-lease-refused")
+    lease!(scope, 0, 2, 2)
+
+    # The claim read the record while its lease had no idle place: they came back
+    # before its request for new ones, which the full limit refuses.
+    assert {:ok, %{reservation_ids: [reservation_id]}} =
+             LimitStore.lease_and_spend(ctx(), scope,
+               shard_id: 0,
+               lease_amount: 1,
+               amount: 1,
+               ttl_ms: 1_000,
+               now_ms: 1_001
+             )
+
+    assert {:ok, owner} =
+             LimitStore.release(ctx(), scope,
+               shard_id: 0,
+               reservation_ids: [reservation_id],
+               now_ms: 1_002
+             )
+
+    assert owner.leases[0].in_use == 0
+  end
+
   test "a claim whose clock is behind the last one is not refused" do
     type = governed_type(2)
     create(type, 2)
@@ -141,6 +182,21 @@ defmodule Ferricstore.Flow.RunningLimitTest do
     assert length(Enum.uniq(done)) == 40
     assert max_running() <= 3
     assert in_use(type) == 0
+  end
+
+  test "claims of one worker at the same time are not refused over their clocks" do
+    type = governed_type(400)
+    create(type, 200)
+
+    results =
+      1..200
+      |> Task.async_stream(fn _index -> claim(type, "a", 1) end,
+        max_concurrency: 200,
+        timeout: 60_000
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert [] = Enum.reject(results, &match?({:ok, [_]}, &1))
   end
 
   describe "cluster feature level 13" do

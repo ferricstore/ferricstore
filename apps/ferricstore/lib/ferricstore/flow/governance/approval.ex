@@ -76,20 +76,12 @@ defmodule Ferricstore.Flow.Governance.Approval do
         {:error, "ERR flow approval now_ms cannot precede requested_at_ms"}
 
       expired?(approval, now_ms) ->
-        expired = %{
-          approval
-          | status: :expired,
-            decided_by: nil,
-            decided_at_ms: now_ms,
-            decision_reason: nil
-        }
-
         {:error,
          Decision.conflict(%{
            approval_id: approval.id,
            status: :expired,
            message: "Approval #{approval.id} expired before it was decided"
-         }), expired}
+         }), as_of(approval, now_ms)}
 
       true ->
         {:ok,

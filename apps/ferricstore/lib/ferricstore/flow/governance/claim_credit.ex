@@ -11,6 +11,7 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
   # places that are about to be used.
 
   alias Ferricstore.Cluster.FeatureLevel
+  alias Ferricstore.CommandTime
   alias Ferricstore.Flow.Governance.CreditLease
   alias Ferricstore.Flow.Governance.LimitCache
   alias Ferricstore.Flow.Governance.LimitStore
@@ -35,6 +36,7 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
     # Prefetched places need no look at the owner record.
     case spend(ctx, limit, limit.shard_id) do
       {:ok, _limit} = spent -> spent
+      {:error, %{code: "FLOW_LIMIT_SPEND_UNKNOWN_OUTCOME"}} = unknown -> unknown
       {:error, _reason} -> take_from_owner(ctx, limit)
     end
   end
@@ -48,12 +50,18 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
   end
 
   defp attempt(ctx, limit, owner, source, attempts_left) do
+    limit = at_present(limit)
+    stored = owner
+    owner = configured(owner, limit)
+
     case plan(owner, limit, gather?(ctx, limit.scope)) do
+      # This node's copy may be behind; a refusal is decided on the owner's.
+      {:exhausted, _free} when source == :local ->
+        refresh(ctx, limit, attempts_left)
+
       {:exhausted, free} ->
-        # This node's copy may be behind; a refusal is decided on the owner's.
-        if source == :local,
-          do: refresh(ctx, limit, attempts_left),
-          else: {:error, CreditLease.exhausted(refused_by(owner, limit), limit.amount, free)}
+        refused = {:error, CreditLease.exhausted(owner || limit, limit.amount, free)}
+        if outdated?(stored, owner), do: store_limit(ctx, limit, owner, refused), else: refused
 
       {:spend, shard_id} ->
         ctx
@@ -64,6 +72,42 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
         ctx
         |> lease_and_spend(after_last_spend(limit, owner, shard_id), shard_id, amount)
         |> retry(ctx, limit, attempts_left)
+    end
+  end
+
+  # A claim that waited for other claims' spends must not date its own before them.
+  defp at_present(%{server_clock?: true} = limit),
+    do: %{limit | now_ms: max(limit.now_ms, CommandTime.now_ms())}
+
+  defp at_present(limit), do: limit
+
+  # The policy's limit replaces the owner's with the next lease or spend, which
+  # takes idle places above a lower limit away.
+  defp configured(%CreditLease.Owner{} = owner, %{config_version: version} = limit)
+       when is_integer(version) do
+    case CreditLease.reconfigure(owner, limit.limit, version) do
+      {:ok, owner} -> owner
+      {:error, _conflict, owner} -> owner
+    end
+  end
+
+  defp configured(owner, _limit), do: owner
+
+  defp outdated?(%{config_version: stored}, %{config_version: version}), do: stored != version
+  defp outdated?(_no_owner, _limit), do: false
+
+  # The first claim a new limit refuses writes that limit to the owner's record,
+  # with a spend the store refuses as well, unless places came back meanwhile.
+  defp store_limit(ctx, limit, owner, refused) do
+    shard_id =
+      if is_map_key(owner.leases, limit.shard_id),
+        do: limit.shard_id,
+        else: owner.leases |> Map.keys() |> Enum.min(fn -> limit.shard_id end)
+
+    case spend(ctx, after_last_spend(limit, owner, shard_id), shard_id) do
+      {:ok, _spent} = spent -> spent
+      {:error, %{code: "FLOW_LIMIT_SPEND_UNKNOWN_OUTCOME"}} = unknown -> unknown
+      {:error, _reason} -> refused
     end
   end
 
@@ -98,8 +142,16 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
 
   defp refresh(ctx, limit, attempts_left) do
     with {:ok, owner} <- LimitStore.get(ctx, limit.scope, now_ms: limit.now_ms) do
-      attempt(ctx, limit, owner, :owner, attempts_left)
+      attempt(ctx, limit, record(owner), :owner, attempts_left)
     end
+  end
+
+  # `LimitStore.get/3` answers with plain maps.
+  defp record(nil), do: nil
+
+  defp record(owner) do
+    leases = Map.new(owner.leases, fn {id, lease} -> {id, struct(CreditLease.Lease, lease)} end)
+    struct(CreditLease.Owner, %{owner | leases: leases})
   end
 
   # Where the places come from: this shard's idle ones, another shard's, new
@@ -108,7 +160,7 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
   defp plan(nil, limit, _gather?), do: plan_new_owner(limit)
 
   defp plan(owner, limit, gather?) do
-    free = free_places(owner, limit)
+    free = owner.free
 
     leases =
       owner.leases
@@ -136,28 +188,6 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
 
   defp plan_new_owner(limit),
     do: {:lease, limit.shard_id, max(limit.amount, min(limit.lease_size, limit.limit))}
-
-  # The policy's limit replaces the owner's with the next lease or spend.
-  defp free_places(owner, limit) do
-    held =
-      Enum.reduce(owner.leases, 0, fn {_shard_id, lease}, total ->
-        total + lease.available + lease.in_use
-      end)
-
-    max(current_limit(owner, limit) - held, 0)
-  end
-
-  defp current_limit(owner, %{config_version: version, limit: limit})
-       when is_integer(version) do
-    if version > owner.config_version, do: limit, else: owner.limit
-  end
-
-  defp current_limit(owner, _limit), do: owner.limit
-
-  defp refused_by(nil, limit), do: Map.take(limit, [:scope, :limit])
-
-  defp refused_by(owner, limit),
-    do: %{scope: owner.scope, limit: current_limit(owner, limit)}
 
   defp spend(ctx, limit, shard_id) do
     ctx

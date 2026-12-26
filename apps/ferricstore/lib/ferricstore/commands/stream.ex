@@ -855,7 +855,7 @@ defmodule Ferricstore.Commands.Stream do
           end
 
         _other_store_or_unbounded_range ->
-          with :ok <- Meta.ensure_read_type(key, type_key, store) do
+          with :live <- live_stream(key, type_key, store) do
             indexed_stream_range(key, entry_prefix, range_start, range_end, count, false, store)
           end
       end
@@ -863,6 +863,16 @@ defmodule Ferricstore.Commands.Stream do
       with :ok <- Meta.ensure_read_type(key, store) do
         scanned_stream_range(key, range_start, range_end, count, store)
       end
+    end
+  end
+
+  # A stream that expired has nothing to read, though its entries may still be
+  # stored.
+  defp live_stream(key, type_key, store) do
+    case Meta.read_status(key, type_key, store) do
+      :live -> :live
+      :missing -> []
+      {:error, _reason} = error -> error
     end
   end
 
@@ -894,7 +904,7 @@ defmodule Ferricstore.Commands.Stream do
       if range_start == :min and range_end == :max and paged_stream_range?(store) do
         reverse_full_stream_range(key, type_key, entry_prefix, count, store)
       else
-        with :ok <- Meta.ensure_read_type(key, type_key, store) do
+        with :live <- live_stream(key, type_key, store) do
           indexed_stream_range(key, entry_prefix, range_start, range_end, count, true, store)
         end
       end
@@ -1104,9 +1114,7 @@ defmodule Ferricstore.Commands.Stream do
   end
 
   defp resolve_last_id(key, "$", store) do
-    ensure_meta_table()
-
-    case Meta.entries(key, store) do
+    case Meta.checked_entries(key, store) do
       [{^key, _len, _first, last, _ms, _seq}] -> last
       [] -> "0-0"
       {:error, {:storage_read_failed, _reason}} = failure -> ReadResult.command_error(failure)

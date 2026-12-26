@@ -198,17 +198,40 @@ defmodule Ferricstore.Flow.ClaimWake do
   defp moved_to(flow, _state, _attrs), do: flow
 
   # A Flow that ended makes nothing due itself, so the walk goes on with its
-  # parent, and further up while parents end too.
-  defp flow_hints([], _ctx), do: []
+  # parent, and further up while parents end with it. A client names a Flow's
+  # parent as it likes, also the Flow itself: no Flow is looked at twice.
+  defp flow_hints(flows, ctx),
+    do: flow_hints(flows, MapSet.new(flows, &state_key/1), ctx)
 
-  defp flow_hints(flows, ctx) do
+  defp flow_hints([], _seen, _ctx), do: []
+
+  defp flow_hints(flows, seen, ctx) do
     now_ms = Ferricstore.CommandTime.now_ms()
     {ended, live} = Enum.split_with(flows, &LMDB.terminal_state?(&1.state))
-    parents = ended |> Enum.flat_map(&parent_key/1) |> Enum.uniq()
+
+    # When the last child of each parent ended.
+    parents =
+      for flow <- ended, key <- parent_key(flow), key not in seen, reduce: %{} do
+        parents -> Map.update(parents, key, updated_at(flow), &max(&1, updated_at(flow)))
+      end
+
+    {keys, ended_at} = Enum.unzip(parents)
+
+    next =
+      for {value, at_ms} <- Enum.zip(stored_values(ctx, keys), ended_at),
+          parent <- decoded(value),
+          moved_by_child?(parent, at_ms),
+          do: parent
 
     for(flow <- live, due?(flow), do: flow_hint(flow, now_ms)) ++
-      (ctx |> stored_values(parents) |> Enum.flat_map(&decoded/1) |> flow_hints(ctx))
+      flow_hints(next, MapSet.union(seen, MapSet.new(keys)), ctx)
   end
+
+  # A parent that ended before its child has told its own parent already.
+  defp moved_by_child?(parent, child_ended_at_ms),
+    do: not LMDB.terminal_state?(parent.state) or updated_at(parent) >= child_ended_at_ms
+
+  defp updated_at(flow), do: Map.get(flow, :updated_at_ms) || 0
 
   # A running Flow is due only at the end of its lease, which waiting claims look
   # up themselves.

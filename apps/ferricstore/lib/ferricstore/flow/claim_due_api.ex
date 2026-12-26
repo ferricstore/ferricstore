@@ -163,6 +163,7 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
              ) do
           {:ok, records} when is_list(records) ->
             with :ok <- ClaimScope.verify_records(records, expected_metadata) do
+              records = newest_claims(records)
               {:ok, return_records(ctx, records, payload_return, return_mode, named_values)}
             end
 
@@ -172,6 +173,41 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
       end
     end
   end
+
+  # A claim takes several writes, each with its own time. When a lease ends
+  # before the claim does, a later write takes that Flow over again, and only
+  # its lease counts.
+  defp newest_claims([_first, _second | _rest] = records) do
+    if lease_ended_meanwhile?(records) do
+      newest =
+        Enum.reduce(records, %{}, fn record, newest ->
+          Map.update(newest, flow_identity(record), record.fencing_token, fn token ->
+            max(token, record.fencing_token)
+          end)
+        end)
+
+      Enum.filter(records, &(Map.fetch!(newest, flow_identity(&1)) == &1.fencing_token))
+    else
+      records
+    end
+  end
+
+  defp newest_claims(records), do: records
+
+  defp lease_ended_meanwhile?([first | rest]) do
+    {first_end_ms, last_claim_ms} =
+      Enum.reduce(
+        rest,
+        {first.lease_deadline_ms, first.updated_at_ms},
+        fn record, {end_ms, claim_ms} ->
+          {min(end_ms, record.lease_deadline_ms), max(claim_ms, record.updated_at_ms)}
+        end
+      )
+
+    first_end_ms <= last_claim_ms
+  end
+
+  defp flow_identity(record), do: {Map.get(record, :partition_key), record.id}
 
   defp bind_claim_scope(ctx, attrs, :resolve), do: ClaimScope.bind_attrs(ctx, attrs)
 
@@ -471,6 +507,9 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
             end
 
           other ->
+            if Enum.any?(keys, &ClaimWaiters.has_live_waiter?/1),
+              do: recheck(ctx, type, scoped_wait_opts)
+
             other
         end
     after
@@ -558,7 +597,15 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
     end
   end
 
-  defp router_result(ctx, attrs, true, reclaim_ratio) when reclaim_ratio > 0 do
+  defp router_result(ctx, attrs, true, reclaim_ratio) when reclaim_ratio > 0,
+    do: take_over_and_claim(ctx, attrs, reclaim_ratio)
+
+  defp router_result(ctx, attrs, _reclaim_expired?, _ratio) do
+    Router.flow_claim_due(ctx, attrs)
+  end
+
+  @doc false
+  def take_over_and_claim(ctx, attrs, reclaim_ratio) do
     limit = Map.fetch!(attrs, :limit)
     initial_reclaim_limit = max(1, div(limit * reclaim_ratio + 99, 100))
     normal_state = normal_state_filter(Map.fetch!(attrs, :state))
@@ -570,26 +617,23 @@ defmodule Ferricstore.Flow.ClaimDueAPI do
          {:ok, normal} <-
            ctx
            |> router_maybe(normal_attrs(attrs, normal_state, remaining_after_reclaim))
-           |> keep_claimed(reclaimed_first),
+           |> keep_claimed(attrs, reclaimed_first),
          attrs = ClaimReservations.drop_used(attrs, normal),
          remaining_after_normal = limit - length(reclaimed_first) - length(normal),
          {:ok, reclaimed_more} <-
            ctx
            |> router_maybe(%{attrs | state: "running", limit: remaining_after_normal})
-           |> keep_claimed(reclaimed_first ++ normal) do
+           |> keep_claimed(attrs, reclaimed_first ++ normal) do
       {:ok, reclaimed_first ++ normal ++ reclaimed_more}
     end
   end
 
-  defp router_result(ctx, attrs, _reclaim_expired?, _ratio) do
-    Router.flow_claim_due(ctx, attrs)
+  # An error after a first part claimed Flows must not hide them.
+  defp keep_claimed({:error, _reason} = error, attrs, claimed) do
+    with :keep <- Router.flow_claim_due_stopped(attrs, error, length(claimed)), do: {:ok, []}
   end
 
-  # An error after a first pass claimed Flows must not hide them, unless its
-  # own outcome is unknown.
-  defp keep_claimed({:error, {:timeout, :unknown_outcome}} = unknown, _claimed), do: unknown
-  defp keep_claimed({:error, _reason}, [_ | _]), do: {:ok, []}
-  defp keep_claimed(result, _claimed), do: result
+  defp keep_claimed(result, _attrs, _claimed), do: result
 
   defp router_result_with_governance_limit(ctx, attrs, reclaim_expired?, reclaim_ratio, nil) do
     router_result(ctx, attrs, reclaim_expired?, reclaim_ratio)
