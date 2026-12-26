@@ -51,14 +51,17 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
 
   defp attempt(ctx, limit, owner, source, attempts_left) do
     limit = at_present(limit)
+    stored = owner
     owner = configured(owner, limit)
 
     case plan(owner, limit, gather?(ctx, limit.scope)) do
+      # This node's copy may be behind; a refusal is decided on the owner's.
+      {:exhausted, _free} when source == :local ->
+        refresh(ctx, limit, attempts_left)
+
       {:exhausted, free} ->
-        # This node's copy may be behind; a refusal is decided on the owner's.
-        if source == :local,
-          do: refresh(ctx, limit, attempts_left),
-          else: {:error, CreditLease.exhausted(owner || limit, limit.amount, free)}
+        refused = {:error, CreditLease.exhausted(owner || limit, limit.amount, free)}
+        if outdated?(stored, owner), do: store_limit(ctx, limit, owner, refused), else: refused
 
       {:spend, shard_id} ->
         ctx
@@ -89,6 +92,24 @@ defmodule Ferricstore.Flow.Governance.ClaimCredit do
   end
 
   defp configured(owner, _limit), do: owner
+
+  defp outdated?(%{config_version: stored}, %{config_version: version}), do: stored != version
+  defp outdated?(_no_owner, _limit), do: false
+
+  # The first claim a new limit refuses writes that limit to the owner's record,
+  # with a spend the store refuses as well, unless places came back meanwhile.
+  defp store_limit(ctx, limit, owner, refused) do
+    shard_id =
+      if is_map_key(owner.leases, limit.shard_id),
+        do: limit.shard_id,
+        else: owner.leases |> Map.keys() |> Enum.min(fn -> limit.shard_id end)
+
+    case spend(ctx, after_last_spend(limit, owner, shard_id), shard_id) do
+      {:ok, _spent} = spent -> spent
+      {:error, %{code: "FLOW_LIMIT_SPEND_UNKNOWN_OUTCOME"}} = unknown -> unknown
+      {:error, _reason} -> refused
+    end
+  end
 
   # A lease refuses a spend dated before its last one. Another node's clock may
   # be ahead, and claims are not applied in the order they read the clock, so a
