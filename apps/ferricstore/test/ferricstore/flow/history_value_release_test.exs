@@ -212,7 +212,8 @@ defmodule Ferricstore.Flow.HistoryValueReleaseTest do
   # A release made from history older than the rewind's (a node that trimmed
   # further) may delete a value an event the rewind still sees refers to. The
   # rewind must not bring back a ref to a deleted value.
-  test "a rewind cannot restore a value a release deleted", %{ctx: ctx} do
+  test "a rewind cannot restore a value a release deleted", %{ctx: ctx} = context do
+    stop_background_release(context)
     assert {:ok, %{active: 2}} = FerricStore.raise_cluster_feature_level(2)
     id = unique("release-guard")
     run_cycles(id, "release-guard")
