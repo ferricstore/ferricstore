@@ -6,6 +6,13 @@ defmodule Ferricstore.OperationalLimits do
   memory, the filesystem backing `:data_dir`, and scheduler count. Operators can
   override the detected ceilings in application config, but normal deployments
   should not need hand tuning when moving between instance sizes.
+
+  ## Disks that hold other data
+
+  A disk that FerricStore has to itself is as full as its used bytes say. On a
+  disk it shares, the files of others say nothing about how much room its own
+  data needs, so `count_store_share/3` goes by the part FerricStore uses of what
+  it can have: its own bytes of its own and the free ones.
   """
 
   @default_rss_warn_ratio 0.70
@@ -17,6 +24,11 @@ defmodule Ferricstore.OperationalLimits do
   @default_disk_pressure_ratio 0.80
   @default_disk_reject_ratio 0.90
   @default_disk_panic_ratio 0.95
+
+  # Free space counts as if a disk were at most this large. At the default
+  # ratios new Flows pause below 11.5 GiB free and writes stop below 6.4 GiB,
+  # whoever filled the disk.
+  @default_disk_ratio_max_bytes 64 * 1024 * 1024 * 1024
 
   @default_inline_value_max_bytes 64 * 1024
   @default_blob_threshold_bytes 256 * 1024
@@ -74,25 +86,7 @@ defmodule Ferricstore.OperationalLimits do
       panic: ratio(opts, :rss_panic_ratio, :operational_rss_panic_ratio, @default_rss_panic_ratio)
     }
 
-    disk_ratios = %{
-      warn: ratio(opts, :disk_warn_ratio, :operational_disk_warn_ratio, @default_disk_warn_ratio),
-      pressure:
-        ratio(
-          opts,
-          :disk_pressure_ratio,
-          :operational_disk_pressure_ratio,
-          @default_disk_pressure_ratio
-        ),
-      reject:
-        ratio(
-          opts,
-          :disk_reject_ratio,
-          :operational_disk_reject_ratio,
-          @default_disk_reject_ratio
-        ),
-      panic:
-        ratio(opts, :disk_panic_ratio, :operational_disk_panic_ratio, @default_disk_panic_ratio)
-    }
+    disk_ratios = disk_ratios(opts)
 
     rss_ratio = ratio_of(rss_bytes, memory_limit)
     disk_ratio = ratio_of(disk.used_bytes, disk.total_bytes)
@@ -108,6 +102,7 @@ defmodule Ferricstore.OperationalLimits do
     disk =
       Map.merge(disk, %{
         used_ratio: disk_ratio,
+        pressure_ratio: disk_ratio,
         level: classify_ratio(disk_ratio, disk_ratios),
         thresholds: bytes_thresholds(disk.total_bytes, disk_ratios)
       })
@@ -120,6 +115,59 @@ defmodule Ferricstore.OperationalLimits do
       disk: disk,
       recommendations: recommendations(cpu_count, shard_count, memory_limit, disk.total_bytes)
     }
+  end
+
+  @doc """
+  The size a disk is taken to have at most when its free space is judged:
+  `:operational_disk_ratio_max_bytes`, 64 GiB by default.
+
+      iex> Ferricstore.OperationalLimits.disk_ratio_max_bytes(disk_ratio_max_bytes: 1_000)
+      1000
+  """
+  @spec disk_ratio_max_bytes(keyword()) :: pos_integer()
+  def disk_ratio_max_bytes(opts \\ []) do
+    positive_int([
+      Keyword.get(opts, :disk_ratio_max_bytes),
+      configured_int(:operational_disk_ratio_max_bytes),
+      @default_disk_ratio_max_bytes
+    ])
+  end
+
+  @doc """
+  Judges the disk of a `snapshot/1` by what FerricStore itself stores on it.
+
+  `:pressure_ratio` and `:level` go by the larger of two parts: what
+  `store_bytes` are of themselves and the free space, and what is used of a disk
+  of `disk_ratio_max_bytes/1` with this free space. They never come out higher
+  than the part of the whole disk in use, so nothing changes for a disk that
+  FerricStore fills itself, or one no larger than that size.
+
+  Here others use 1,700 of 1,800 GiB, and FerricStore 10:
+
+      iex> gib = 1024 * 1024 * 1024
+      iex> disk = %{total_bytes: 1_800 * gib, used_bytes: 1_710 * gib, available_bytes: 90 * gib, used_ratio: 0.95}
+      iex> shared = Ferricstore.OperationalLimits.count_store_share(disk, 10 * gib)
+      iex> {shared.level, shared.pressure_ratio}
+      {:ok, 0.1}
+  """
+  @spec count_store_share(map(), non_neg_integer(), keyword()) :: map()
+  def count_store_share(disk, store_bytes, opts \\ []) do
+    if disk.total_bytes > disk_ratio_max_bytes(opts) do
+      available = disk.available_bytes
+      judged_total = disk_ratio_max_bytes(opts)
+
+      own_part = ratio_of(store_bytes, store_bytes + available) || 1.0
+      judged_part = max(judged_total - available, 0) / judged_total
+      ratio = min(disk.used_ratio, max(own_part, judged_part))
+
+      Map.merge(disk, %{
+        store_bytes: store_bytes,
+        pressure_ratio: ratio,
+        level: classify_ratio(ratio, disk_ratios(opts))
+      })
+    else
+      disk
+    end
   end
 
   @spec memory_limit_bytes(keyword()) :: non_neg_integer()
@@ -162,6 +210,28 @@ defmodule Ferricstore.OperationalLimits do
         rss_pressure: "skip cold-read promotion and increase cleanup pressure",
         rss_reject: "reject writes according to eviction policy/backpressure"
       }
+    }
+  end
+
+  defp disk_ratios(opts) do
+    %{
+      warn: ratio(opts, :disk_warn_ratio, :operational_disk_warn_ratio, @default_disk_warn_ratio),
+      pressure:
+        ratio(
+          opts,
+          :disk_pressure_ratio,
+          :operational_disk_pressure_ratio,
+          @default_disk_pressure_ratio
+        ),
+      reject:
+        ratio(
+          opts,
+          :disk_reject_ratio,
+          :operational_disk_reject_ratio,
+          @default_disk_reject_ratio
+        ),
+      panic:
+        ratio(opts, :disk_panic_ratio, :operational_disk_panic_ratio, @default_disk_panic_ratio)
     }
   end
 
