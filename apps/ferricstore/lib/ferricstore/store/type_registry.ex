@@ -20,7 +20,7 @@ defmodule Ferricstore.Store.TypeRegistry do
   3. Returns `{:error, wrongtype_message}` if the type mismatches
   """
 
-  alias Ferricstore.Store.{CompoundKey, LocalTxStore, Ops, Promotion, ReadResult}
+  alias Ferricstore.Store.{CompoundKey, DiskAdmission, LocalTxStore, Ops, Promotion, ReadResult}
 
   @wrongtype_msg "WRONGTYPE Operation against a key holding the wrong kind of value"
 
@@ -59,6 +59,12 @@ defmodule Ferricstore.Store.TypeRegistry do
   @spec check_or_set_status(binary(), CompoundKey.data_type(), map()) ::
           :ok | {:ok, :created} | {:error, term()} | ReadResult.failure()
   def check_or_set_status(redis_key, type, store) do
+    # A command that stores members claims the type first, so a full disk
+    # refuses it here, before it writes anything.
+    DiskAdmission.admit(store, [redis_key], fn -> claim_type(redis_key, type, store) end)
+  end
+
+  defp claim_type(redis_key, type, store) do
     case Ops.compound_type_claim(store, redis_key, type) do
       :unsupported -> do_check_or_set_status(redis_key, type, store)
       :ok -> :ok

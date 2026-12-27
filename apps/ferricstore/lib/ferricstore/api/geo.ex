@@ -3,7 +3,6 @@ defmodule FerricStore.API.Geo do
 
   import FerricStore.API.Store
   alias Ferricstore.Commands.Geo
-  alias Ferricstore.Store.Router
 
   @type key :: FerricStore.key()
   @type value :: FerricStore.value()
@@ -43,11 +42,7 @@ defmodule FerricStore.API.Geo do
           {:ok, non_neg_integer()} | {:error, binary()}
   def geoadd(key, members) when is_list(members) do
     pairs = Enum.map(members, fn {lng, lat, member} -> {lng * 1.0, lat * 1.0, member} end)
-    ctx = default_ctx()
-
-    Router.with_key_latch(ctx, key, fn ->
-      wrap_result(Geo.handle_ast({:geoadd, key, [], pairs}, build_compound_store(key)))
-    end)
+    wrap_result(Geo.handle_ast({:geoadd, key, [], pairs}, default_ctx()))
   end
 
   @doc """

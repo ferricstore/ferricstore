@@ -36,6 +36,7 @@ defmodule Ferricstore.Commands.TDigest do
   """
 
   alias Ferricstore.Commands.PreparedCommand
+  alias Ferricstore.Store.DiskAdmission
   alias Ferricstore.Store.Ops
   alias Ferricstore.Store.ReadResult
   alias Ferricstore.Store.Router
@@ -125,7 +126,9 @@ defmodule Ferricstore.Commands.TDigest do
     end
   end
 
-  defp handle_ast({:tdigest_reset, [key]}, :here, store), do: reset_digest(key, store)
+  # Writes an empty digest over a full one.
+  defp handle_ast({:tdigest_reset, [key]}, :here, store),
+    do: DiskAdmission.go_on(fn -> reset_digest(key, store) end)
 
   defp handle_ast({:tdigest_quantile, key, quantiles}, :here, store) do
     with :ok <- validate_quantile_list(quantiles),

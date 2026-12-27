@@ -140,6 +140,11 @@ defmodule Ferricstore.Commands.KeyDiscovery do
   ))
 
   @doc false
+  # The commands that can write to their keys, in upper case.
+  @spec write_commands() :: [binary()]
+  def write_commands, do: MapSet.to_list(@write_key_commands)
+
+  @doc false
   @spec structured_native_command?(binary()) :: boolean()
   def structured_native_command?(command) when is_binary(command) do
     MapSet.member?(@structured_native_commands, String.upcase(command))

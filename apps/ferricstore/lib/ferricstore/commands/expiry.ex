@@ -3,7 +3,7 @@ defmodule Ferricstore.Commands.Expiry do
   alias Ferricstore.Commands.CompoundSnapshot
   alias Ferricstore.Commands.ExpiryTime
   alias Ferricstore.Store.CompoundKey
-  alias Ferricstore.Store.{Ops, ReadResult, TypeRegistry}
+  alias Ferricstore.Store.{DiskAdmission, Ops, ReadResult, TypeRegistry}
   alias Ferricstore.Transaction.SingleCommand
 
   @probabilistic_types ["bloom", "cms", "cuckoo", "topk"]
@@ -231,7 +231,7 @@ defmodule Ferricstore.Commands.Expiry do
     do: write_plain_expiry(key, value, expire_at_ms, :rewrite, store)
 
   defp write_plain_expiry(key, value, expire_at_ms, :rewrite, store) do
-    case Ops.put(store, key, value, expire_at_ms) do
+    case DiskAdmission.go_on(fn -> Ops.put(store, key, value, expire_at_ms) end) do
       :ok -> 1
       {:error, _} = error -> error
     end

@@ -144,6 +144,37 @@ defmodule Ferricstore.FlowBackpressureTest do
     assert message =~ "reason=rss_pressure"
   end
 
+  test "starting and claiming a new Flow in one call is refused like creating it" do
+    type = "overload-start-#{System.unique_integer([:positive])}"
+    start = &FerricStore.flow_start_and_claim(&1, type, "queued", worker: "w1")
+
+    assert {:ok, %{id: "running", lease_token: token, fencing_token: fence}} = start.("running")
+    Admission.pause_creates(:disk_pressure, 2_000)
+
+    assert {:error, "BUSY FerricStore overloaded" <> reason} = start.("new")
+    assert reason =~ "retry_after_ms=2000 reason=disk_pressure"
+    assert {:ok, nil} = FerricStore.flow_get("new")
+
+    # The Flow that exists is finished.
+    assert :ok = FerricStore.flow_complete("running", token, fencing_token: fence)
+  end
+
+  test "running new Flows through all their steps in one call is refused like creating them" do
+    type = "overload-steps-#{System.unique_integer([:positive])}"
+    opts = [type: type, worker: "w1", states: ["queued", "sent"]]
+    items = [%{id: "steps-a"}, %{id: "steps-b"}]
+    Admission.pause_creates(:disk_pressure, 2_000)
+
+    assert {:error, "BUSY FerricStore overloaded" <> _reason} =
+             FerricStore.flow_run_steps_many(items, opts)
+
+    assert {:ok, nil} = FerricStore.flow_get("steps-a")
+
+    Admission.clear_create_pause()
+    assert :ok = FerricStore.flow_run_steps_many(items, opts)
+    assert {:ok, %{state: "completed"}} = FerricStore.flow_get("steps-a")
+  end
+
   test "flow_create telemetry separates attempts successes and rejections" do
     attach_flow_telemetry([
       [:ferricstore, :flow, :create, :attempt],

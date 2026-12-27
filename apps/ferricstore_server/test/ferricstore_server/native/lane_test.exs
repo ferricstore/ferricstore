@@ -2,6 +2,7 @@ defmodule FerricstoreServer.Native.LaneTest do
   use ExUnit.Case, async: false
   @moduletag :global_state
 
+  alias Ferricstore.Store.DiskPressure
   alias FerricstoreServer.Acl
   alias FerricstoreServer.Connection.Auth
   alias FerricstoreServer.Native.{Codec, Lane, OutboundBudget, ResourceBudget}
@@ -838,6 +839,47 @@ defmodule FerricstoreServer.Native.LaneTest do
     |> Enum.each(fn {response, request_id} ->
       assert_pipeline_pairs_response(response, @op_pipeline, request_id, [["ok", 1]])
     end)
+  end
+
+  test "refuses the data writes of a batch while the disk is nearly full, and frees space" do
+    ctx = command_state().instance_ctx
+    shards = 0..(ctx.shard_count - 1)
+    on_exit(fn -> Enum.each(shards, &DiskPressure.clear_operational/1) end)
+    assert {:ok, 1} = FerricStore.sadd("native:lane:full:set", ["member"])
+    assert {:ok, 1} = FerricStore.zadd("native:lane:full:zset", [{1.5, "member"}])
+    Enum.each(shards, &DiskPressure.set_operational/1)
+
+    {:ok, pid} = Lane.start_link(self(), @lane_id, command_state())
+    on_exit(fn -> Lane.stop(pid) end)
+
+    writes = [
+      {22, {"native:lane:full:new", "field", "value"}},
+      {23, {"native:lane:full:new", "a"}},
+      {24, {"native:lane:full:new", "a"}},
+      {25, {"native:lane:full:new", "member"}},
+      {26, {"native:lane:full:new", 1.5, "member"}},
+      {31, {"native:lane:full:set", "member"}},
+      {32, {"native:lane:full:zset", "member"}}
+    ]
+
+    Lane.enqueue_many(
+      pid,
+      for {{mode, item}, index} <- Enum.with_index(writes) do
+        compact_data_write_pipeline_frame(500 + index, mode, [item])
+      end
+    )
+
+    assert_receive {:native_lane_responses, @lane_id, responses, 7}, @receive_timeout
+    {refused, freed} = Enum.split(responses, 5)
+    shard = Ferricstore.Store.Router.shard_for(ctx, "native:lane:full:new")
+
+    for response <- refused do
+      assert IO.iodata_to_binary(response) =~
+               "ERR disk pressure on shard #{shard}, rejecting write"
+    end
+
+    for {response, index} <- Enum.with_index(freed, 5),
+        do: assert_pipeline_pairs_response(response, @op_pipeline, 500 + index, [["ok", 1]])
   end
 
   test "one-frame compact data writes retain mailbox order" do

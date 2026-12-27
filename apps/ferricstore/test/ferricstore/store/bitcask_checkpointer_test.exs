@@ -15,8 +15,11 @@ defmodule Ferricstore.Store.BitcaskCheckpointerTest do
   """
   use ExUnit.Case, async: false
 
+  import Ferricstore.Test.Eventually
+
   alias Ferricstore.Store.ActiveFile
   alias Ferricstore.Store.BitcaskCheckpointer
+  alias Ferricstore.Store.DiskPressure
   alias Ferricstore.Bitcask.NIF
 
   # Checkpointer is linked via start_link — when the test process exits,
@@ -32,6 +35,16 @@ defmodule Ferricstore.Store.BitcaskCheckpointerTest do
       :exit, :noproc -> :ok
       :exit, _ -> :ok
     end
+  end
+
+  defp start_checkpointer(ctx, opts) do
+    name = :"ck_pressure_#{:erlang.unique_integer([:positive])}"
+
+    {:ok, pid} =
+      BitcaskCheckpointer.start_link([index: 0, instance_ctx: ctx, name: name] ++ opts)
+
+    on_exit(fn -> safe_stop(pid) end)
+    pid
   end
 
   setup do
@@ -117,6 +130,67 @@ defmodule Ferricstore.Store.BitcaskCheckpointerTest do
     # Sanity: the fsync actually touched the active file (v2_fsync on a
     # real path returns :ok; the NIF is loaded).
     assert File.exists?(active_path)
+  end
+
+  describe "disk pressure of a failed write" do
+    # Every write that stores data is refused meanwhile, so no such write can
+    # show that the disk works again.
+    test "ends when the disk takes writes, without a write of a client", %{ctx: ctx, tmp: tmp} do
+      start_checkpointer(ctx, checkpoint_interval_ms: 20)
+      DiskPressure.set(ctx, 0)
+
+      assert eventually(fn -> not DiskPressure.under_pressure?(ctx, 0) end, timeout: 1_500)
+      assert File.ls!(tmp) == ["00000.log"]
+    end
+
+    test "stays while the disk takes none", %{ctx: ctx, tmp: tmp, active_path: active_path} do
+      missing = Path.join(tmp, "unmounted")
+      ActiveFile.publish(ctx, 0, 0, Path.join(missing, "00000.log"), missing)
+      start_checkpointer(ctx, checkpoint_interval_ms: 20)
+      DiskPressure.set(ctx, 0)
+
+      Process.sleep(200)
+      assert DiskPressure.under_pressure?(ctx, 0)
+
+      ActiveFile.publish(ctx, 0, 0, active_path, tmp)
+      assert eventually(fn -> not DiskPressure.under_pressure?(ctx, 0) end, timeout: 1_500)
+    end
+
+    test "stays while the written data cannot be synced", %{ctx: ctx} do
+      works? = :atomics.new(1, signed: false)
+
+      ctx =
+        Map.put(ctx, :fsync_async, fn caller, corr_id, _path ->
+          if :atomics.get(works?, 1) == 1,
+            do: send(caller, {:tokio_complete, corr_id, :ok, nil}),
+            else: send(caller, {:tokio_complete, corr_id, :error, "Input/output error"})
+
+          :ok
+        end)
+
+      start_checkpointer(ctx, checkpoint_interval_ms: 20, checkpoint_idle_ms: 0)
+      :atomics.put(ctx.checkpoint_flags, 1, 1)
+
+      assert_receive {:checkpoint, _measurements, %{status: :error}}, 2_000
+      Process.sleep(200)
+      assert DiskPressure.under_pressure?(ctx, 0)
+
+      :atomics.put(works?, 1, 1)
+      assert eventually(fn -> not DiskPressure.under_pressure?(ctx, 0) end, timeout: 1_500)
+    end
+
+    test "is left for an interval to the writes that go on", %{ctx: ctx} do
+      pid = start_checkpointer(ctx, checkpoint_interval_ms: 60_000)
+      DiskPressure.set(ctx, 0)
+
+      send(pid, :tick)
+      _state = :sys.get_state(pid)
+      assert DiskPressure.under_pressure?(ctx, 0)
+
+      send(pid, :tick)
+      _state = :sys.get_state(pid)
+      refute DiskPressure.under_pressure?(ctx, 0)
+    end
   end
 
   test "sync_now performs a synchronous fsync and clears the flag", %{ctx: ctx} do

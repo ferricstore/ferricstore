@@ -10,6 +10,7 @@ defmodule Ferricstore.Commands.Cuckoo do
   alias Ferricstore.Bitcask.{Async, NIF}
   alias Ferricstore.Commands.ProbType
   alias Ferricstore.ProbFile
+  alias Ferricstore.Store.Ops
 
   @prob_read_timeout_ms 5_000
   @default_capacity 1024
@@ -378,7 +379,7 @@ defmodule Ferricstore.Commands.Cuckoo do
     do: {:error, "ERR wrong number of arguments for '#{String.downcase(command)}' command"}
 
   defp insert_allowed(key, %{create: false}, store) do
-    if cuckoo_file_exists?(key, store), do: :ok, else: {:error, "ERR not found"}
+    if cuckoo_exists?(key, store), do: :ok, else: {:error, "ERR not found"}
   end
 
   defp insert_allowed(_key, _opts, _store), do: :ok
@@ -561,22 +562,15 @@ defmodule Ferricstore.Commands.Cuckoo do
     end
   end
 
-  # Checks if a cuckoo filter key already exists. Uses store.exists? when
-  # available (checks Bitcask metadata), falls back to file check.
-  defp cuckoo_file_exists?(key, store) do
-    case Map.get(store, :exists?) do
-      nil ->
-        path = prob_path(store, key, "cuckoo")
-        Ferricstore.FS.exists?(path)
-
-      exists_fn ->
-        exists_fn.(key)
-    end
-  end
+  # The key says whether it exists. Its file can be there after the key is
+  # deleted, so it is asked only for a store without keys.
+  defp cuckoo_exists?(key, store) when is_struct(store), do: Ops.exists?(store, key)
+  defp cuckoo_exists?(key, %{exists?: exists?}), do: exists?.(key)
+  defp cuckoo_exists?(key, store), do: Ferricstore.FS.exists?(prob_path(store, key, "cuckoo"))
 
   defp check_cuckoo_not_exists(key, store) do
     case ProbType.check_create(key, :cuckoo, store) do
-      :ok -> if cuckoo_file_exists?(key, store), do: {:error, "ERR item exists"}, else: :ok
+      :ok -> if cuckoo_exists?(key, store), do: {:error, "ERR item exists"}, else: :ok
       {:error, :exists} -> {:error, "ERR item exists"}
       {:error, _} = error -> error
     end

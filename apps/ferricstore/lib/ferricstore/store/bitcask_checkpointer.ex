@@ -37,6 +37,15 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
   On fsync error (disk full, I/O error), we re-set the flag so the next
   tick retries, and raise DiskPressure to shed writes.
 
+  ## Ending disk pressure
+
+  A failed write raises the shard's DiskPressure, which refuses every write that
+  stores data, and a write that succeeds ends it. A shard that gets no other
+  writes would stay blocked long after the disk is well again. So when the
+  pressure has been up for a whole interval and nothing is left to fsync, a tick
+  writes a small file next to the data, syncs and deletes it, and ends the
+  pressure if that works.
+
   ## Configuration
 
     * `:checkpoint_interval_ms` (default 10_000 = 10s) — how often to
@@ -62,6 +71,9 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
   @default_interval_ms 10_000
   @default_idle_ms 250
   @default_max_delay_ms 180_000
+
+  @probe_file ".disk-probe"
+  @probe_bytes 1_048_576
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -117,6 +129,7 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
       current_corr_id: nil,
       current_started_at: nil,
       dirty_since_ms: nil,
+      write_failed?: false,
       last_write_seen_ms: monotonic_ms(),
       last_write_version: write_version(ctx, index)
     }
@@ -342,11 +355,11 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
           end
       end
     else
-      %{
+      maybe_end_disk_pressure(%{
         state
         | dirty_since_ms: nil,
           last_write_version: write_version(state.instance_ctx, state.index)
-      }
+      })
     end
   rescue
     exception ->
@@ -360,6 +373,31 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
       )
 
       state
+  end
+
+  defp maybe_end_disk_pressure(state) do
+    failed? = DiskPressure.write_failed?(state.instance_ctx, state.index)
+
+    # The first tick that sees it leaves an interval to the writes that go on.
+    if failed? and state.write_failed? and disk_takes_writes?(state) do
+      DiskPressure.clear(state.instance_ctx, state.index)
+      Logger.info("BitcaskCheckpointer shard=#{state.index}: the disk takes writes again")
+      %{state | write_failed?: false}
+    else
+      %{state | write_failed?: failed?}
+    end
+  end
+
+  defp disk_takes_writes?(state) do
+    {_fid, _active_path, shard_path} = ActiveFile.get(state.instance_ctx, state.index)
+    path = Path.join(shard_path, @probe_file)
+
+    try do
+      # Random bytes, so a file system that compresses needs the space too.
+      File.write(path, :crypto.strong_rand_bytes(@probe_bytes), [:raw, :sync]) == :ok
+    after
+      Ferricstore.FS.rm(path)
+    end
   end
 
   defp checkpoint_decision(state) do

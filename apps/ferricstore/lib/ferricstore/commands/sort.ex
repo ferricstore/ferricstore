@@ -18,7 +18,7 @@ defmodule Ferricstore.Commands.Sort do
   """
 
   alias Ferricstore.Commands.{Hash, List, Set, SortedSet, Strings}
-  alias Ferricstore.Store.{SlotMap, TypeRegistry}
+  alias Ferricstore.Store.{DiskAdmission, SlotMap, TypeRegistry}
   alias Ferricstore.Transaction.{ReplicaCompat, SingleCommand}
 
   @store_level 12
@@ -356,13 +356,15 @@ defmodule Ferricstore.Commands.Sort do
     do: store_here(key, destination, opts, store)
 
   defp store_here(key, destination, opts, store) do
-    with values when is_list(values) <- sorted(key, opts, store),
-         values = Enum.map(values, &(&1 || "")),
-         count when is_integer(count) <- Strings.handle_ast({:del, [destination]}, store) do
-      case values do
-        [] -> 0
-        _values -> List.handle("RPUSH", [destination | values], store)
+    DiskAdmission.admit(store, [destination], fn ->
+      with values when is_list(values) <- sorted(key, opts, store),
+           values = Enum.map(values, &(&1 || "")),
+           count when is_integer(count) <- Strings.handle_ast({:del, [destination]}, store) do
+        case values do
+          [] -> 0
+          _values -> List.handle("RPUSH", [destination | values], store)
+        end
       end
-    end
+    end)
   end
 end
