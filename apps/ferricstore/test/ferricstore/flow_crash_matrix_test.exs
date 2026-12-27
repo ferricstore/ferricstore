@@ -7,6 +7,8 @@ defmodule Ferricstore.FlowCrashMatrixTest do
   @moduletag timeout: 240_000
 
   alias Ferricstore.Flow.HistoryProjector
+  alias Ferricstore.Flow.HistoryProjector.{KeyCodec, Log}
+  alias Ferricstore.Flow.Keys
   alias Ferricstore.Flow.LMDBWriter
   alias Ferricstore.Raft.WARaftBackend
   alias Ferricstore.Store.Router
@@ -187,8 +189,16 @@ defmodule Ferricstore.FlowCrashMatrixTest do
     id = unique("matrix-history-flow")
     shard = flow_shard(id, partition)
 
+    # Stop at the sync that has all three events (created, claimed, completed),
+    # wherever the timer splits them: what a killed projector had not written
+    # comes back only on a node restart.
+    fault =
+      install_blocking_fault(
+        :after_flow_history_fsync,
+        &(logged_events(&1.file_path, id, partition) == 3)
+      )
+
     create_and_complete(type, partition, id, result: :binary.copy("history-result:", 128))
-    fault = install_blocking_fault(:after_flow_history_fsync)
 
     op =
       start_unlinked(fn ->
@@ -395,6 +405,20 @@ defmodule Ferricstore.FlowCrashMatrixTest do
       300,
       100
     )
+  end
+
+  defp logged_events(file_path, id, partition) do
+    history_key = Keys.history_key(id, partition)
+
+    {:ok, events} =
+      Log.reduce_metadata_pages_buffered(file_path, 0, 0, fn {key, _, _, _, _}, count ->
+        case KeyCodec.parse_history_entry_key(key) do
+          {:ok, ^history_key, _event_id, _event_ms} -> count + 1
+          _other -> count
+        end
+      end)
+
+    events
   end
 
   defp create_and_complete(type, partition, id, opts) do
