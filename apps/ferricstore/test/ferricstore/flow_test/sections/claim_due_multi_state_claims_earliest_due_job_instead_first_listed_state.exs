@@ -429,6 +429,7 @@ defmodule Ferricstore.FlowTest.Sections.ClaimDueMultiStateClaimsEarliestDueJobIn
         type = uid("claim-block-credit")
         partition_key = uid("tenant")
 
+        # They wait longer than any step here takes; the test stops them itself.
         tasks =
           for idx <- 1..3 do
             Task.async(fn ->
@@ -436,7 +437,7 @@ defmodule Ferricstore.FlowTest.Sections.ClaimDueMultiStateClaimsEarliestDueJobIn
                 worker: "worker-credit-#{idx}",
                 partition_key: partition_key,
                 limit: 10,
-                block_ms: 1_000,
+                block_ms: 60_000,
                 return: :jobs_compact
               )
             end)
@@ -474,7 +475,17 @@ defmodule Ferricstore.FlowTest.Sections.ClaimDueMultiStateClaimsEarliestDueJobIn
 
         assert [_ | _] = claimed
         assert Enum.sort(Enum.map(claimed, &hd/1)) == Enum.sort(ids)
-        assert Ferricstore.Flow.ClaimWaiters.total_count() == 2
+
+        # The winner looks for work it left and may wake another worker, which is
+        # off the list until it has claimed nothing and waits again.
+        ShardHelpers.eventually(
+          fn -> Ferricstore.Flow.ClaimWaiters.total_count() == 2 end,
+          "the two other claims wait on",
+          400,
+          5
+        )
+
+        assert Enum.count(tasks, &Process.alive?(&1.pid)) == 2
 
         Enum.each(tasks, &Task.shutdown(&1, :brutal_kill))
       end
