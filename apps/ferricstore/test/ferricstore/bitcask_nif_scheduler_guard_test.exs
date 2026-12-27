@@ -138,13 +138,15 @@ defmodule Ferricstore.BitcaskNifSchedulerGuardTest do
       |> Path.join("**/*.rs")
       |> Path.wildcard()
       |> Enum.flat_map(fn path ->
-        path
-        |> File.read!()
-        |> String.split("\n")
+        # Read once: each NIF is checked against every allowed name, and a read
+        # per check took more than this test's 30 seconds on a slow disk.
+        lines = path |> File.read!() |> String.split("\n")
+
+        lines
         |> Enum.with_index(1)
         |> Enum.filter(fn {line, line_no} ->
           line =~ ~r/^\s*#\[rustler::nif\(schedule = "Dirty(?:Io|Cpu)"\)\]/ and
-            not allowed_dirty_nif?(path, line_no)
+            not allowed_dirty_nif?(path, lines, line_no)
         end)
         |> Enum.map(fn {line, line_no} -> "#{Path.relative_to_cwd(path)}:#{line_no}:#{line}" end)
       end)
@@ -268,25 +270,21 @@ defmodule Ferricstore.BitcaskNifSchedulerGuardTest do
     body
   end
 
-  defp lmdb_nif?(path, schedule_line_no) do
-    path
-    |> File.read!()
-    |> String.split("\n")
+  defp allowed_dirty_nif?(path, lines, schedule_line_no) do
+    String.ends_with?(path, "flow_index.rs") or
+      lmdb_nif?(lines, schedule_line_no) or
+      Enum.any?(@dirty_cpu_async_copy_nifs, &nif_near_line?(lines, schedule_line_no, &1)) or
+      Enum.any?(@dirty_io_nifs, &nif_near_line?(lines, schedule_line_no, &1))
+  end
+
+  defp lmdb_nif?(lines, schedule_line_no) do
+    lines
     |> Enum.slice(schedule_line_no, 4)
     |> Enum.any?(&String.match?(&1, ~r/^\s*fn lmdb_/))
   end
 
-  defp allowed_dirty_nif?(path, schedule_line_no) do
-    String.ends_with?(path, "flow_index.rs") or
-      lmdb_nif?(path, schedule_line_no) or
-      Enum.any?(@dirty_cpu_async_copy_nifs, &nif_near_line?(path, schedule_line_no, &1)) or
-      Enum.any?(@dirty_io_nifs, &nif_near_line?(path, schedule_line_no, &1))
-  end
-
-  defp nif_near_line?(path, schedule_line_no, function) do
-    path
-    |> File.read!()
-    |> String.split("\n")
+  defp nif_near_line?(lines, schedule_line_no, function) do
+    lines
     |> Enum.slice(schedule_line_no, 12)
     |> Enum.any?(&String.match?(&1, ~r/^\s*(?:pub\s+)?fn #{function}\b/))
   end
