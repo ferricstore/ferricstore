@@ -168,7 +168,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
     case Process.whereis(projector) do
       nil ->
-        enqueue_overflow(instance_ctx, shard_index, projector, nil, entries)
+        enqueue_overflow(instance_ctx, shard_index, projector, entries)
 
       pid when is_pid(pid) ->
         case Pending.reserve_pending(projector, pid, length(entries)) do
@@ -196,25 +196,24 @@ defmodule Ferricstore.Flow.HistoryProjector do
               max_pending_entries
             )
 
-            enqueue_overflow(instance_ctx, shard_index, projector, pid, entries)
+            enqueue_overflow(instance_ctx, shard_index, projector, entries)
 
           {:error, :not_registered} ->
-            enqueue_overflow(instance_ctx, shard_index, projector, pid, entries)
+            enqueue_overflow(instance_ctx, shard_index, projector, entries)
         end
     end
   catch
     :exit, _reason -> {:error, :not_started}
   end
 
-  defp enqueue_overflow(instance_ctx, shard_index, projector, pid, entries) do
+  defp enqueue_overflow(instance_ctx, shard_index, projector, entries) do
     case Pending.append_overflow(projector, entries) do
       {:ok, sequence} ->
         case Pending.reserve_replay_range(projector, entries) do
           :ok ->
             case Pending.commit_overflow(projector, sequence) do
               :ok ->
-                _ = pid
-                :ok
+                request_overflow_drain(projector)
 
               {:error, reason} ->
                 mark_queue_full(instance_ctx, shard_index)
@@ -230,6 +229,16 @@ defmodule Ferricstore.Flow.HistoryProjector do
       {:error, reason} ->
         mark_queue_full(instance_ctx, shard_index)
         {:error, {:overflow_failed, reason}}
+    end
+  end
+
+  # A full queue is written out, and overflow drained after it. One with room
+  # by now, because it was written out before our row was there or because the
+  # projector has only just started, may have no reason left to look for it.
+  defp request_overflow_drain(projector) do
+    case Pending.owner_with_room(projector) do
+      {:ok, pid} -> GenServer.cast(pid, :drain_overflow)
+      :none -> :ok
     end
   end
 
@@ -806,13 +815,16 @@ defmodule Ferricstore.Flow.HistoryProjector do
       after_state.flushed_index != before.flushed_index
   end
 
+  # Draining reserves room before it takes rows, which can be all the room of a
+  # small queue; with nothing to take, enqueuers would find it full for that.
   defp drain_overflow(state) do
-    case overflow_drain_limit(state) do
-      0 ->
-        schedule_overflow_drain(state)
-
-      limit ->
-        drain_overflow_batch(state, limit)
+    if Pending.overflow_empty?(state.projector_name) do
+      state
+    else
+      case overflow_drain_limit(state) do
+        0 -> schedule_overflow_drain(state)
+        limit -> drain_overflow_batch(state, limit)
+      end
     end
   end
 
@@ -820,9 +832,11 @@ defmodule Ferricstore.Flow.HistoryProjector do
     case Pending.reserve_pending(state, limit) do
       :ok ->
         case Pending.take_overflow(state.projector_name, limit) do
+          # The oldest row is still being staged. Its writer may have found the
+          # queue full with our reservation, and then does not ask for a drain.
           {:ok, []} ->
             :ok = Pending.release_pending(state, limit)
-            state
+            schedule_overflow_drain(state)
 
           {:ok, entries} ->
             :ok = Pending.release_pending(state, limit - length(entries))

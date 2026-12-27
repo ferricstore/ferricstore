@@ -67,6 +67,20 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
     end
   end
 
+  # The registered projector, when its queue has room.
+  def owner_with_room(projector) when is_atom(projector) do
+    case lookup(projector) do
+      {:ok, _counter, :infinity, owner} ->
+        {:ok, owner}
+
+      {:ok, counter, max_pending, owner} ->
+        if :atomics.get(counter, 1) < max_pending, do: {:ok, owner}, else: :none
+
+      :error ->
+        :none
+    end
+  end
+
   # What a projector of this name left registered: one that stopped took its
   # registration with it, one killed outright did not, and its counter holds
   # the history it had not written. It stays until the next projector
@@ -308,6 +322,16 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
       _end_or_other_projector ->
         :infinity
     end
+  end
+
+  # Rows still being staged count too: the drain must look again for them.
+  def overflow_empty?(projector) when is_atom(projector) do
+    case :ets.whereis(@overflow_registry) do
+      :undefined -> true
+      table -> not match?({^projector, _sequence}, :ets.next(table, {projector, 0}))
+    end
+  rescue
+    ArgumentError -> true
   end
 
   # Entries without a Raft index come from a projector outside WARaft, which
