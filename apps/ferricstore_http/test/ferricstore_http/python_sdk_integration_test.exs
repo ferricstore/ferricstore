@@ -65,7 +65,7 @@ defmodule FerricstoreHttp.PythonSdkIntegrationTest do
     assert status == 0, output
     assert output =~ ~s("suite": "python_sdk_http_integration")
     assert output =~ ~s("status": "ok")
-    assert output =~ ~s("workflow_commands": 67)
+    assert output =~ ~s("workflow_commands": 70)
 
     command_surface =
       output
@@ -74,7 +74,7 @@ defmodule FerricstoreHttp.PythonSdkIntegrationTest do
       |> Jason.decode!()
 
     expected_workflow_commands = MapSet.new(command_surface["workflow_command_names"])
-    assert MapSet.size(expected_workflow_commands) == 67
+    assert MapSet.size(expected_workflow_commands) == 70
 
     integration_test =
       Path.join(python_sdk_path, "tests/integration/test_ferricstore_integration.py")
@@ -127,8 +127,17 @@ defmodule FerricstoreHttp.PythonSdkIntegrationTest do
       |> Enum.filter(&String.starts_with?(&1, "FLOW."))
       |> MapSet.new()
 
-    assert observed_workflow_commands == expected_workflow_commands,
-           "valid workflow scenarios missed: #{inspect(MapSet.difference(expected_workflow_commands, observed_workflow_commands) |> Enum.sort())}"
+    unused_workflow_commands =
+      MapSet.difference(expected_workflow_commands, observed_workflow_commands)
+
+    # The SDK's fork scenario runs over the native protocol only.
+    assert Enum.sort(unused_workflow_commands) == [
+             "FLOW.FORK",
+             "FLOW.FORK.CANCEL",
+             "FLOW.FORK.GET"
+           ]
+
+    assert MapSet.subset?(observed_workflow_commands, expected_workflow_commands)
   end
 
   defp assert_query_indexes_ready do

@@ -50,23 +50,23 @@ jobs:
           - sdk: Go
             id: go
             repository: ferricstore/ferricstore-go
-            ref: v0.11.10
+            ref: v0.22.0
           - sdk: Python
             id: python
             repository: ferricstore/ferricstore-python
-            ref: c24d2fa237fb33c7fa293232109131a1efa13a76
+            ref: v0.22.0
           - sdk: TypeScript
             id: typescript
             repository: ferricstore/ferricstore-typescript
-            ref: 80c8c86963eaf3f499c14a5e3a49e3fd8d04a0b0
+            ref: v0.25.0
           - sdk: Elixir
             id: elixir
             repository: ferricstore/ferricstore-elixir
-            ref: 88cbab3d4482cae1c523ff336f38a755a175fc6a
+            ref: v0.23.0
           - sdk: Java
             id: java
             repository: ferricstore/ferricstore-java
-            ref: 75b20cdd3fb0dffdddf372bd659f71e40f8e2f3f
+            ref: v0.11.0
     steps:
       - name: Checkout official SDK
         uses: actions/checkout@v6

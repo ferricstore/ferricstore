@@ -416,6 +416,14 @@ defmodule Ferricstore.GitHubActionsGuardTest do
     assert integration_test =~ "System.fetch_env!(\"FERRICSTORE_REQUIRE_IO_URING\")"
   end
 
+  @published_sdks [
+    {"python", "v0.22.0"},
+    {"typescript", "v0.25.0"},
+    {"go", "v0.22.0"},
+    {"java", "v0.11.0"},
+    {"elixir", "v0.23.0"}
+  ]
+
   test "published SDK compatibility runs official integration suites against this commit" do
     path = Path.join(@repo_root, ".github/workflows/sdk-integration.yml")
 
@@ -426,30 +434,13 @@ defmodule Ferricstore.GitHubActionsGuardTest do
     assert workflow =~ "context: ."
     assert workflow =~ "outputs: type=docker,dest=/tmp/ferricstore-sdk-image.tar"
     assert workflow =~ "docker load --input"
-    assert workflow =~ "repository: ferricstore/ferricstore-go\n            ref: v0.11.10"
+    test_workflow = File.read!(Path.join(@repo_root, ".github/workflows/test.yml"))
 
-    assert workflow =~
-             "repository: ferricstore/ferricstore-python\n            ref: c24d2fa237fb33c7fa293232109131a1efa13a76"
+    for {sdk, ref} <- @published_sdks do
+      assert workflow =~ "repository: ferricstore/ferricstore-#{sdk}\n            ref: #{ref}\n"
 
-    assert workflow =~
-             "repository: ferricstore/ferricstore-typescript\n            ref: 80c8c86963eaf3f499c14a5e3a49e3fd8d04a0b0"
-
-    assert workflow =~
-             "repository: ferricstore/ferricstore-elixir\n            ref: 88cbab3d4482cae1c523ff336f38a755a175fc6a"
-
-    assert workflow =~
-             "repository: ferricstore/ferricstore-java\n            ref: 75b20cdd3fb0dffdddf372bd659f71e40f8e2f3f"
-
-    refute workflow =~ "ref: v0.11.6"
-
-    for repository <- [
-          "ferricstore/ferricstore-go",
-          "ferricstore/ferricstore-python",
-          "ferricstore/ferricstore-typescript",
-          "ferricstore/ferricstore-elixir",
-          "ferricstore/ferricstore-java"
-        ] do
-      assert workflow =~ "repository: #{repository}"
+      assert test_workflow =~
+               "repository: ferricstore/ferricstore-#{sdk}\n          ref: #{ref}\n"
     end
 
     assert workflow =~ "./scripts/integration-docker.sh"
@@ -465,11 +456,6 @@ defmodule Ferricstore.GitHubActionsGuardTest do
     assert workflow =~ "jdx/mise-action@v4"
     assert workflow =~ "mise run integration:candidate"
     refute workflow =~ "continue-on-error: true"
-
-    test_workflow = File.read!(Path.join(@repo_root, ".github/workflows/test.yml"))
-
-    assert test_workflow =~
-             "repository: ferricstore/ferricstore-java\n          ref: 75b20cdd3fb0dffdddf372bd659f71e40f8e2f3f"
   end
 
   test "container workflows publish only to the official Quay.io repository" do

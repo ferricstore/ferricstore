@@ -176,6 +176,10 @@ def run_coalescing() -> None:
     assert after - before == 1, f"coalescing used {after - before} HTTP requests"
 
 
+# Commands of ferricstore2 that the SDK offers and FerricStore does not have.
+FERRICSTORE2_COMMANDS = {"FLOW.RELEASE", "FLOW.RELEASE_MANY"}
+
+
 def sdk_workflow_commands() -> set[str]:
     """Discover exact workflow command literals exposed by this SDK checkout."""
     package = pathlib.Path(ferricstore.__file__).resolve().parent
@@ -183,7 +187,7 @@ def sdk_workflow_commands() -> set[str]:
     pattern = re.compile(r'''["'](FLOW\.[A-Z0-9_.]+)["']''')
     for source in package.rglob("*.py"):
         commands.update(pattern.findall(source.read_text(encoding="utf-8")))
-    return commands
+    return commands - FERRICSTORE2_COMMANDS
 
 
 def run_workflow_command_surface() -> int:
@@ -196,7 +200,7 @@ def run_workflow_command_surface() -> int:
     state-machine semantics are covered by the real SDK workflow scenarios.
     """
     commands = sdk_workflow_commands()
-    assert len(commands) >= 67, f"unexpectedly small SDK workflow surface: {len(commands)}"
+    assert len(commands) >= 70, f"unexpectedly small SDK workflow surface: {len(commands)}"
 
     sdk = client(max_connections=1)
     failures: list[str] = []
