@@ -213,7 +213,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
           :ok ->
             case Pending.commit_overflow(projector, sequence) do
               :ok ->
-                request_overflow_drain(projector)
+                Pending.request_overflow_drain(projector)
 
               {:error, reason} ->
                 mark_queue_full(instance_ctx, shard_index)
@@ -229,16 +229,6 @@ defmodule Ferricstore.Flow.HistoryProjector do
       {:error, reason} ->
         mark_queue_full(instance_ctx, shard_index)
         {:error, {:overflow_failed, reason}}
-    end
-  end
-
-  # A full queue is written out, and overflow drained after it. One with room
-  # by now, because it was written out before our row was there or because the
-  # projector has only just started, may have no reason left to look for it.
-  defp request_overflow_drain(projector) do
-    case Pending.owner_with_room(projector) do
-      {:ok, pid} -> GenServer.cast(pid, :drain_overflow)
-      :none -> :ok
     end
   end
 
@@ -444,7 +434,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
       )
 
     _ = Pending.take_hand_over(projector_name, shard_data_path)
-    pending_counter = :atomics.new(1, signed: true)
+    pending_counter = Pending.new_counter()
     Pending.register_pending_counter(projector_name, pending_counter, max_pending_entries)
     projected_index = projected_index(instance_ctx, shard_index, shard_data_path)
 
@@ -481,6 +471,8 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   @impl true
   def handle_cast(:drain_overflow, state) do
+    # Before we look, so that a row written from here on asks again.
+    :ok = Pending.overflow_drain_received(state)
     {:noreply, drain_overflow(state)}
   end
 

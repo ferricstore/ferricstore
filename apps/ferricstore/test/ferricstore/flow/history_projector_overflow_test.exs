@@ -117,6 +117,27 @@ defmodule Ferricstore.Flow.HistoryProjectorOverflowTest do
     assert eventually_logged?(dir, [entry(1).key])
   end
 
+  # A projector that writes for a while must not come back to a drain request
+  # for every batch applied meanwhile. One entry fits the queue, two do not.
+  @tag max_pending: 2, flush_interval_ms: 60_000
+  test "overflow written while the projector is busy asks for one drain", %{ctx: ctx, pid: pid} do
+    settle_startup_drain()
+    assert :ok = HistoryProjector.enqueue_async(ctx, 0, [entry(1)], 1)
+    assert {:ok, 1} = HistoryProjector.pending_count(ctx, 0)
+    :ok = :sys.suspend(pid)
+
+    for index <- 1..5 do
+      batch = [entry(2 * index), entry(2 * index + 1)]
+      assert :ok = HistoryProjector.enqueue_async(ctx, 0, batch, 2 * index + 1)
+    end
+
+    assert {:messages, [{:"$gen_cast", :drain_overflow}]} = Process.info(pid, :messages)
+
+    :ok = :sys.resume(pid)
+    assert :ok = HistoryProjector.flush(ctx, 0)
+    assert {:ok, false} = HistoryProjector.history_pending?(ctx, 0)
+  end
+
   # A projector looks for overflow once right after it starts, which would hide
   # that nothing else makes it look.
   defp settle_startup_drain, do: Process.sleep(20)

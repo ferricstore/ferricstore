@@ -90,7 +90,9 @@ defmodule Ferricstore.Flow.HistoryProjector.Pending do
     do: PendingRegistry.overflow_history_pending?(projector)
 
   defdelegate overflow_empty?(projector), to: PendingRegistry
-  defdelegate owner_with_room(projector), to: PendingRegistry
+  defdelegate request_overflow_drain(projector), to: PendingRegistry
+  defdelegate overflow_drain_received(state), to: PendingRegistry
+  defdelegate new_counter(), to: PendingRegistry
 
   def delete_overflow(projector, sequence),
     do: PendingRegistry.delete_overflow(projector, sequence)
