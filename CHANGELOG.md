@@ -4,6 +4,8 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+## 0.12.28 - 2026-12-27
+
 - A large disk that other programs fill no longer stops FerricStore. New Flows
   were refused once the disk was 82% full, and string writes at 90%, with
   hundreds of GiB free: `BUSY ... reason=disk_pressure`. On a disk over 64 GiB
@@ -13,6 +15,10 @@ All notable changes to FerricStore will be documented here.
   `:operational_disk_ratio_max_bytes` moves these limits. The guide now
   explains them
   ([configuration](guides/configuration.md#when-the-disk-or-the-machines-memory-fills-up)).
+- The newest event of a Flow could stay out of `FLOW.HISTORY` until the shard's
+  next write or consistent read. It could happen on a server with less than
+  about 2.4 GB of memory for FerricStore, and on any server right after a burst
+  that filled the history queue. No event was lost.
 
 ## 0.12.27 - 2026-12-26
 
