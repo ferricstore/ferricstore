@@ -1002,14 +1002,28 @@ defmodule Ferricstore.Test.ShardHelpers do
   def setup_isolated_data_dir do
     original_dir = Application.get_env(:ferricstore, :data_dir, "data")
 
-    tmp_dir =
-      Path.join(System.tmp_dir!(), "ferricstore_isolated_#{System.unique_integer([:positive])}")
-
+    tmp_dir = isolated_data_dir()
     server_started? = application_started?(:ferricstore_server)
 
     restart_with_data_dir(tmp_dir, server_started?, clean?: true)
 
     %{original_dir: original_dir, tmp_dir: tmp_dir, server_started?: server_started?}
+  end
+
+  @doc """
+  Returns a new temporary data directory path that no other test run uses.
+
+  ## Examples
+
+      ShardHelpers.isolated_data_dir()
+      #=> "/tmp/ferricstore_isolated_42_q3vX0mZ1bT5nYk8w"
+  """
+  @spec isolated_data_dir() :: Path.t()
+  def isolated_data_dir do
+    # unique_integer/1 only distinguishes names within one VM.
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    name = "ferricstore_isolated_#{System.unique_integer([:positive])}_#{suffix}"
+    Path.join(System.tmp_dir!(), name)
   end
 
   @doc """

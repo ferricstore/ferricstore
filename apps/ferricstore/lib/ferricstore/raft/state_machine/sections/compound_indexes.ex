@@ -2563,17 +2563,22 @@ defmodule Ferricstore.Raft.StateMachine.Sections.CompoundIndexes do
         end
       end
 
-      defp prob_file_path_for_delete(state, key) do
-        if CompoundKey.internal_key?(key) do
-          nil
-        else
-          case prob_type_marker(state, key) do
-            type when type in [:bloom, :cms, :cuckoo, :topk] ->
-              prob_path(state, key, prob_extension(type))
+      # A key's own record and the marker of its type are deleted one after the
+      # other, by one entry or two. The file goes with either.
+      defp prob_file_path_for_delete(state, <<"T:", _key::binary>> = type_key),
+        do: prob_file_path_of_type(state, CompoundKey.extract_redis_key(type_key))
 
-            _missing_or_non_prob ->
-              nil
-          end
+      defp prob_file_path_for_delete(state, key) do
+        if CompoundKey.internal_key?(key), do: nil, else: prob_file_path_of_type(state, key)
+      end
+
+      defp prob_file_path_of_type(state, key) do
+        case prob_type_marker(state, key) do
+          type when type in [:bloom, :cms, :cuckoo, :topk] ->
+            prob_path(state, key, prob_extension(type))
+
+          _missing_or_non_prob ->
+            nil
         end
       end
 

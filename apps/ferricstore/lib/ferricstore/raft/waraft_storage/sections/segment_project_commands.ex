@@ -137,7 +137,8 @@ defmodule Ferricstore.Raft.WARaftStorage.Sections.SegmentProjectCommands do
         redis_key = CompoundKey.extract_redis_key(compound_key)
 
         with :ok <- segment_project_check_fetch_or_compute_lock(sm_state, redis_key, nil),
-             true <- segment_shared_compound_projection_safe?(sm_state, redis_key) do
+             true <- segment_shared_compound_projection_safe?(sm_state, redis_key),
+             false <- segment_prob_type_marker?(sm_state, compound_key) do
           new_sm_state =
             sm_state
             |> segment_project_delete(compound_key)
@@ -148,7 +149,7 @@ defmodule Ferricstore.Raft.WARaftStorage.Sections.SegmentProjectCommands do
           {:error, _reason} = error ->
             {:ok, sm_state, error, 0}
 
-          false ->
+          _not_projectable ->
             :unsupported
         end
       end
@@ -1007,7 +1008,9 @@ defmodule Ferricstore.Raft.WARaftStorage.Sections.SegmentProjectCommands do
       defp segment_projectable_batch_command?(sm_state, {:compound_delete, compound_key}) do
         redis_key = if is_binary(compound_key), do: CompoundKey.extract_redis_key(compound_key)
 
-        is_binary(compound_key) and segment_shared_compound_projection_safe?(sm_state, redis_key)
+        is_binary(compound_key) and
+          segment_shared_compound_projection_safe?(sm_state, redis_key) and
+          not segment_prob_type_marker?(sm_state, compound_key)
       end
 
       defp segment_projectable_batch_command?(sm_state, {:compound_batch_put, redis_key, entries})
@@ -1257,6 +1260,17 @@ defmodule Ferricstore.Raft.WARaftStorage.Sections.SegmentProjectCommands do
           non_neg_integer?(expire_at_ms) and
           segment_shared_compound_projection_safe?(sm_state, redis_key, compound_key, 1)
       end
+
+      # A Bloom filter, Cuckoo filter, Count-Min sketch or Top-K list has a file,
+      # which the state machine removes with the marker of its type.
+      defp segment_prob_type_marker?(sm_state, <<"T:", _key::binary>> = type_key) do
+        sm_state
+        |> segment_project_live_value(type_key)
+        |> CompoundKey.decode_prob_type()
+        |> is_tuple()
+      end
+
+      defp segment_prob_type_marker?(_sm_state, _compound_key), do: false
 
       defp segment_shared_compound_projection_safe?(sm_state, redis_key) do
         is_binary(redis_key) and
