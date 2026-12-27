@@ -26,6 +26,9 @@ All notable changes to FerricStore will be documented here.
   answered that it exists while its file was still on disk. For the same reason
   `BF.INSERT` made it again without the given options, and `BF.INSERT` and
   `CF.INSERT` did so with `NOCREATE`.
+- Deleting or overwriting a Bloom filter, Cuckoo filter, Count-Min sketch or
+  Top-K list gives back the disk space of its file at once. Below feature level
+  6 the file stayed until the node restarted.
 
 ## 0.12.28 - 2026-12-27
 
