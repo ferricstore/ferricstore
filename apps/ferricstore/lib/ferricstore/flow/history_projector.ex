@@ -168,7 +168,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
     case Process.whereis(projector) do
       nil ->
-        enqueue_overflow(instance_ctx, shard_index, projector, nil, entries)
+        enqueue_overflow(instance_ctx, shard_index, projector, entries)
 
       pid when is_pid(pid) ->
         case Pending.reserve_pending(projector, pid, length(entries)) do
@@ -196,25 +196,24 @@ defmodule Ferricstore.Flow.HistoryProjector do
               max_pending_entries
             )
 
-            enqueue_overflow(instance_ctx, shard_index, projector, pid, entries)
+            enqueue_overflow(instance_ctx, shard_index, projector, entries)
 
           {:error, :not_registered} ->
-            enqueue_overflow(instance_ctx, shard_index, projector, pid, entries)
+            enqueue_overflow(instance_ctx, shard_index, projector, entries)
         end
     end
   catch
     :exit, _reason -> {:error, :not_started}
   end
 
-  defp enqueue_overflow(instance_ctx, shard_index, projector, pid, entries) do
+  defp enqueue_overflow(instance_ctx, shard_index, projector, entries) do
     case Pending.append_overflow(projector, entries) do
       {:ok, sequence} ->
         case Pending.reserve_replay_range(projector, entries) do
           :ok ->
             case Pending.commit_overflow(projector, sequence) do
               :ok ->
-                _ = pid
-                :ok
+                Pending.request_overflow_drain(projector)
 
               {:error, reason} ->
                 mark_queue_full(instance_ctx, shard_index)
@@ -435,7 +434,7 @@ defmodule Ferricstore.Flow.HistoryProjector do
       )
 
     _ = Pending.take_hand_over(projector_name, shard_data_path)
-    pending_counter = :atomics.new(1, signed: true)
+    pending_counter = Pending.new_counter()
     Pending.register_pending_counter(projector_name, pending_counter, max_pending_entries)
     projected_index = projected_index(instance_ctx, shard_index, shard_data_path)
 
@@ -472,6 +471,8 @@ defmodule Ferricstore.Flow.HistoryProjector do
 
   @impl true
   def handle_cast(:drain_overflow, state) do
+    # Before we look, so that a row written from here on asks again.
+    :ok = Pending.overflow_drain_received(state)
     {:noreply, drain_overflow(state)}
   end
 
@@ -806,13 +807,16 @@ defmodule Ferricstore.Flow.HistoryProjector do
       after_state.flushed_index != before.flushed_index
   end
 
+  # Draining reserves room before it takes rows, which can be all the room of a
+  # small queue; with nothing to take, enqueuers would find it full for that.
   defp drain_overflow(state) do
-    case overflow_drain_limit(state) do
-      0 ->
-        schedule_overflow_drain(state)
-
-      limit ->
-        drain_overflow_batch(state, limit)
+    if Pending.overflow_empty?(state.projector_name) do
+      state
+    else
+      case overflow_drain_limit(state) do
+        0 -> schedule_overflow_drain(state)
+        limit -> drain_overflow_batch(state, limit)
+      end
     end
   end
 
@@ -820,9 +824,11 @@ defmodule Ferricstore.Flow.HistoryProjector do
     case Pending.reserve_pending(state, limit) do
       :ok ->
         case Pending.take_overflow(state.projector_name, limit) do
+          # The oldest row is still being staged. Its writer may have found the
+          # queue full with our reservation, and then does not ask for a drain.
           {:ok, []} ->
             :ok = Pending.release_pending(state, limit)
-            state
+            schedule_overflow_drain(state)
 
           {:ok, entries} ->
             :ok = Pending.release_pending(state, limit - length(entries))

@@ -4,6 +4,7 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
   @pending_registry :ferricstore_flow_history_projector_pending_registry
   @replay_reservation_registry :ferricstore_flow_history_projector_replay_reservations
   @overflow_registry :ferricstore_flow_history_projector_overflow
+  @drain_requested 2
 
   def reserve(%{pending_counter: counter, max_pending_entries: max_pending}, count),
     do: reserve_counter(counter, count, max_pending)
@@ -66,6 +67,30 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
       _missing_or_other_owner -> {:error, :not_registered}
     end
   end
+
+  # A full queue is written out, and overflow drained after it. One with room
+  # by now, because it was written out before our row was there or because the
+  # projector has only just started, may have no reason left to look for it.
+  # However many rows are written while the projector is busy, one request
+  # waits in its mailbox.
+  def request_overflow_drain(projector) when is_atom(projector) do
+    with {:ok, counter, max_pending, owner} <- lookup(projector),
+         true <- room?(counter, max_pending),
+         0 <- :atomics.exchange(counter, @drain_requested, 1) do
+      GenServer.cast(owner, :drain_overflow)
+    else
+      _no_projector_or_full_or_requested -> :ok
+    end
+  end
+
+  def overflow_drain_received(%{pending_counter: counter}),
+    do: :atomics.put(counter, @drain_requested, 0)
+
+  # The entries a projector's queue holds, and whether a drain is requested.
+  def new_counter, do: :atomics.new(@drain_requested, signed: true)
+
+  defp room?(_counter, :infinity), do: true
+  defp room?(counter, max_pending), do: :atomics.get(counter, 1) < max_pending
 
   # What a projector of this name left registered: one that stopped took its
   # registration with it, one killed outright did not, and its counter holds
@@ -308,6 +333,16 @@ defmodule Ferricstore.Flow.HistoryProjector.PendingRegistry do
       _end_or_other_projector ->
         :infinity
     end
+  end
+
+  # Rows still being staged count too: the drain must look again for them.
+  def overflow_empty?(projector) when is_atom(projector) do
+    case :ets.whereis(@overflow_registry) do
+      :undefined -> true
+      table -> not match?({^projector, _sequence}, :ets.next(table, {projector, 0}))
+    end
+  rescue
+    ArgumentError -> true
   end
 
   # Entries without a Raft index come from a projector outside WARaft, which
