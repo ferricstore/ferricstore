@@ -1,4 +1,14 @@
-# FerricStore
+# FerricStore (Deprecated — Elixir Server)
+
+> [!WARNING]
+> **This Elixir server repository is deprecated and archived.**
+>
+> All active FerricStore server development and support have moved exclusively to the Rust workflow server: **[`ferricstore/ferricstore2`](https://github.com/ferricstore/ferricstore2)**.
+>
+> - **`v0.12.28` is the final Elixir server release.** No further development, bug fixes, or releases will be published from this repository.
+> - **Scope note:** `ferricstore2` is a **workflow-only** server (Flows, leases, fencing, retries, queries, history, schedules, policies, and governance). It does **not** include the general key-value / Redis-style data-structure store or embedded Elixir server mode that this repository provided.
+> - **All five official client SDKs remain actively supported** against `ferricstore2`: [Python](https://github.com/ferricstore/ferricstore-python), [TypeScript](https://github.com/ferricstore/ferricstore-typescript), [Go](https://github.com/ferricstore/ferricstore-go), [Java](https://github.com/ferricstore/ferricstore-java), and the [Elixir client SDK](https://github.com/ferricstore/ferricstore-elixir).
+> - Existing releases, tags, and container images remain available for reference, but new workflow deployments should use [`ferricstore/ferricstore2`](https://github.com/ferricstore/ferricstore2).
 
 [![Hex.pm](https://img.shields.io/hexpm/v/ferricstore.svg)](https://hex.pm/packages/ferricstore)
 [![Hex Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/ferricstore)
