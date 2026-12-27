@@ -18,6 +18,7 @@ defmodule Ferricstore.Commands.Set do
   alias Ferricstore.Commands.{CollectionScan, RandomPick}
   alias Ferricstore.Commands.Set.{Destination, Intersection, Random, Scan}
   alias Ferricstore.Store.CompoundKey
+  alias Ferricstore.Store.DiskAdmission
   alias Ferricstore.Store.Ops
   alias Ferricstore.Store.ReadResult
   alias Ferricstore.Store.Router
@@ -850,6 +851,12 @@ defmodule Ferricstore.Commands.Set do
   # Inside MULTI the handler runs in the state machine, in order on every
   # replica, and keeps the steps of do_smove/4.
   defp smove_atomic(source, destination, member, store) do
+    DiskAdmission.admit(store, [destination], fn ->
+      do_smove_atomic(source, destination, member, store)
+    end)
+  end
+
+  defp do_smove_atomic(source, destination, member, store) do
     with :ok <- TypeRegistry.command_check_type(source, :set, store) do
       case TypeRegistry.get_type(source, store) do
         "none" ->

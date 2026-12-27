@@ -44,7 +44,7 @@ In embedded mode, these options are **not used** and can be omitted:
 - `:native_response_chunk_bytes` and response coalescing settings (no TCP sends)
 
 On a disk with little free space FerricStore refuses new Flows with a `BUSY`
-error, and then string writes: see
+error, and then every write that stores data: see
 [When the Disk or the Machine's Memory Fills Up](configuration.md#when-the-disk-or-the-machines-memory-fills-up).
 
 ### 3. Start Using It

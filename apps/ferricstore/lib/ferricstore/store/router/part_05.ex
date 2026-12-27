@@ -19,6 +19,7 @@ defmodule Ferricstore.Store.Router.Part05 do
       alias Ferricstore.Store.BlobValue
       alias Ferricstore.Store.CompoundCommand
       alias Ferricstore.Store.CompoundKey
+      alias Ferricstore.Store.DiskAdmission
       alias Ferricstore.Store.DiskPressure
       alias Ferricstore.Store.Keydir
       alias Ferricstore.Store.LFU
@@ -317,18 +318,14 @@ defmodule Ferricstore.Store.Router.Part05 do
       end
 
       defp admit_atomic_string_batch(ctx, shard_index, entries) do
-        cond do
-          DiskPressure.under_pressure?(ctx, shard_index) ->
-            {:error, "ERR disk pressure on shard #{shard_index}, rejecting write"}
-
-          true ->
-            Enum.reduce_while(entries, :ok, fn {key, _value, _expire_at_ms}, :ok ->
-              case check_keydir_full(ctx, key) do
-                :ok -> {:cont, :ok}
-                {:error, _reason} = error -> {:halt, error}
-              end
-            end)
-        end
+        Enum.reduce_while(entries, :ok, fn {key, _value, _expire_at_ms}, :ok ->
+          with :ok <- DiskAdmission.check(ctx, shard_index, key),
+               :ok <- check_keydir_full(ctx, key) do
+            {:cont, :ok}
+          else
+            {:error, _reason} = error -> {:halt, error}
+          end
+        end)
       end
 
       defp submit_atomic_string_batch(ctx, shard_index, command) do
@@ -374,15 +371,9 @@ defmodule Ferricstore.Store.Router.Part05 do
         with :ok <- validate_string_write(ctx, key, value) do
           shard_index = shard_for(ctx, key)
 
-          cond do
-            DiskPressure.under_pressure?(ctx, shard_index) ->
-              {:error, "ERR disk pressure on shard #{shard_index}, rejecting write"}
-
-            true ->
-              case check_keydir_full(ctx, key) do
-                :ok -> {:ok, shard_index}
-                {:error, _reason} = error -> error
-              end
+          with :ok <- DiskAdmission.check(ctx, shard_index, key),
+               :ok <- check_keydir_full(ctx, key) do
+            {:ok, shard_index}
           end
         end
       end
@@ -474,7 +465,7 @@ defmodule Ferricstore.Store.Router.Part05 do
 
       defp batch_quorum_commands(ctx, keyed_commands) do
         if ctx.name == :default do
-          batch_quorum_commands(ctx, keyed_commands, nil)
+          submit_admitted_commands(ctx, keyed_commands, &batch_quorum_commands(ctx, &1, nil))
         else
           Enum.map(keyed_commands, fn {key, command} ->
             raft_write(ctx, shard_for(ctx, key), key, command)
@@ -487,32 +478,36 @@ defmodule Ferricstore.Store.Router.Part05 do
 
       def pipeline_write_batch(ctx, keyed_commands) when is_list(keyed_commands) do
         if ctx.name == :default do
-          # Homogeneous hot pipeline batches go straight to final Ra command shapes.
-          # That avoids allocating per-key command tuples just to compact them later.
-          # The matching state-machine path must stay equally compact: for pure
-          # writes, stage disk records first and publish ETS only after append
-          # succeeds.
-          case direct_batch_command_shape(keyed_commands) do
-            {:put, entries} ->
-              batch_quorum_put(ctx, entries, nil)
-
-            {:delete, keys} ->
-              do_batch_quorum_delete_keys(ctx, keys, nil)
-
-            {:zadd_many_single, entries} ->
-              batch_quorum_zadd_many_single(ctx, entries)
-
-            {:stream_append_many_auto, key, fields_lists} ->
-              batch_quorum_stream_append_many_auto(ctx, key, fields_lists)
-
-            :generic ->
-              batch_quorum_commands(ctx, keyed_commands)
-          end
+          submit_admitted_commands(ctx, keyed_commands, &submit_pipeline_batch(ctx, &1))
         else
           Enum.map(keyed_commands, fn {key, command} ->
             idx = shard_for(ctx, key)
             raft_write(ctx, idx, key, command)
           end)
+        end
+      end
+
+      defp submit_pipeline_batch(ctx, keyed_commands) do
+        # Homogeneous hot pipeline batches go straight to final Ra command shapes.
+        # That avoids allocating per-key command tuples just to compact them later.
+        # The matching state-machine path must stay equally compact: for pure
+        # writes, stage disk records first and publish ETS only after append
+        # succeeds.
+        case direct_batch_command_shape(keyed_commands) do
+          {:put, entries} ->
+            batch_quorum_put(ctx, entries, nil)
+
+          {:delete, keys} ->
+            do_batch_quorum_delete_keys(ctx, keys, nil)
+
+          {:zadd_many_single, entries} ->
+            batch_quorum_zadd_many_single(ctx, entries)
+
+          {:stream_append_many_auto, key, fields_lists} ->
+            batch_quorum_stream_append_many_auto(ctx, key, fields_lists)
+
+          :generic ->
+            batch_quorum_commands(ctx, keyed_commands, nil)
         end
       end
 
@@ -620,8 +615,12 @@ defmodule Ferricstore.Store.Router.Part05 do
 
       @doc false
       def stream_append_many_auto(ctx, key, fields_lists)
-          when is_binary(key) and is_list(fields_lists),
-          do: batch_quorum_stream_append_many_auto(ctx, key, fields_lists)
+          when is_binary(key) and is_list(fields_lists) do
+        case DiskAdmission.check(ctx, shard_for(ctx, key), key) do
+          :ok -> batch_quorum_stream_append_many_auto(ctx, key, fields_lists)
+          refusal -> List.duplicate(refusal, length(fields_lists))
+        end
+      end
 
       @doc false
       def stream_append_auto_items(ctx, [{key, fields} | rest] = items)
@@ -643,6 +642,15 @@ defmodule Ferricstore.Store.Router.Part05 do
 
       @doc false
       def stream_append_many_auto_mixed(ctx, items) when is_list(items) do
+        submit_admitted(
+          ctx,
+          items,
+          fn {key, fields} -> {key, {:stream_append, key, :auto, fields, nil, false}} end,
+          &submit_stream_append_many_auto_mixed(ctx, &1)
+        )
+      end
+
+      defp submit_stream_append_many_auto_mixed(ctx, items) do
         if selected_waraft_ctx?(ctx) do
           {prepared, count} = prepare_stream_append_many_auto_mixed(ctx, items)
 
@@ -864,15 +872,8 @@ defmodule Ferricstore.Store.Router.Part05 do
         with {:ok, key, value, _expire_at_ms} <-
                validate_batch_put_entry(ctx, entry, max_value_size) do
           if pressure? do
-            shard_index = shard_for(ctx, key)
-
-            cond do
-              DiskPressure.under_pressure?(ctx, shard_index) ->
-                {:error, "ERR disk pressure on shard #{shard_index}, rejecting write"}
-
-              true ->
-                check_keydir_full(ctx, key)
-            end
+            with :ok <- DiskAdmission.check(ctx, shard_for(ctx, key), key),
+                 do: check_keydir_full(ctx, key)
           else
             :ok
           end
@@ -897,8 +898,49 @@ defmodule Ferricstore.Store.Router.Part05 do
 
       defp batch_write_pressure?(ctx) do
         :atomics.get(ctx.pressure_flags, 1) == 1 or
-          :atomics.get(ctx.pressure_flags, 2) == 1 or
-          Enum.any?(0..(ctx.shard_count - 1), &DiskPressure.under_pressure?(ctx, &1))
+          :atomics.get(ctx.pressure_flags, 2) == 1 or DiskPressure.any?(ctx)
+      end
+
+      # Submits the items of a pipeline that may be written, and answers the
+      # others with their refusal, in place. `entry_fun` gives the key and the
+      # replicated entry of an item.
+      defp submit_admitted(ctx, items, entry_fun, submit_fun) do
+        if DiskPressure.any?(ctx) do
+          {admitted, indices, refused, count} =
+            Enum.reduce(items, {[], [], %{}, 0}, fn item, {admitted, indices, refused, index} ->
+              {key, entry} = entry_fun.(item)
+
+              case DiskAdmission.check_write(ctx, shard_for(ctx, key), key, entry) do
+                :ok -> {[item | admitted], [index | indices], refused, index + 1}
+                refusal -> {admitted, indices, Map.put(refused, index, refusal), index + 1}
+              end
+            end)
+
+          cond do
+            refused == %{} ->
+              submit_fun.(items)
+
+            admitted == [] ->
+              for index <- 0..(count - 1), do: Map.fetch!(refused, index)
+
+            true ->
+              admitted
+              |> Enum.reverse()
+              |> submit_fun.()
+              |> merge_batch_admission_results(Enum.reverse(indices), refused, count)
+          end
+        else
+          submit_fun.(items)
+        end
+      end
+
+      defp submit_admitted_commands(ctx, keyed_commands, submit_fun) do
+        submit_admitted(
+          ctx,
+          keyed_commands,
+          & &1,
+          submit_fun
+        )
       end
 
       defp merge_batch_admission_results(admitted_results, indices, rejected, count) do

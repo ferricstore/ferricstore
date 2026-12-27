@@ -20,6 +20,7 @@ defmodule Ferricstore.Store.Router.Part09 do
       alias Ferricstore.Store.BlobValue
       alias Ferricstore.Store.CompoundCommand
       alias Ferricstore.Store.CompoundKey
+      alias Ferricstore.Store.DiskAdmission
       alias Ferricstore.Store.LFU
       alias Ferricstore.Store.ListOps
       alias Ferricstore.Store.ReadResult
@@ -39,9 +40,11 @@ defmodule Ferricstore.Store.Router.Part09 do
       defp forced_single_key_quorum(ctx, key, command) do
         idx = shard_for(ctx, key)
 
-        if durable_raft_ctx?(ctx),
-          do: forced_quorum_write(ctx, idx, command, node()),
-          else: GenServer.call(elem(ctx.shard_names, idx), {:standalone_barrier_write, command})
+        with :ok <- DiskAdmission.check_write(ctx, idx, key, command) do
+          if durable_raft_ctx?(ctx),
+            do: forced_quorum_write(ctx, idx, command, node()),
+            else: GenServer.call(elem(ctx.shard_names, idx), {:standalone_barrier_write, command})
+        end
       end
 
       @hll_wrongtype_error {:error,
@@ -99,24 +102,15 @@ defmodule Ferricstore.Store.Router.Part09 do
         with :ok <- validate_string_write(ctx, key, value) do
           idx = shard_for(ctx, key)
 
-          cond do
-            Ferricstore.Store.DiskPressure.under_pressure?(ctx, idx) ->
-              {:error, "ERR disk pressure on shard #{idx}, rejecting write"}
+          with :ok <- DiskAdmission.check(ctx, idx, key),
+               :ok <- check_keydir_full_for_set(ctx, key, opts) do
+            command = {:set, key, value, opts.expire_at_ms, opts}
 
-            true ->
-              case check_keydir_full_for_set(ctx, key, opts) do
-                :ok ->
-                  command = {:set, key, value, opts.expire_at_ms, opts}
-
-                  if durable_raft_ctx?(ctx) do
-                    raft_write(ctx, idx, key, command)
-                  else
-                    GenServer.call(elem(ctx.shard_names, idx), {:standalone_commit, command})
-                  end
-
-                {:error, _} = err ->
-                  err
-              end
+            if durable_raft_ctx?(ctx) do
+              raft_write(ctx, idx, key, command)
+            else
+              GenServer.call(elem(ctx.shard_names, idx), {:standalone_commit, command})
+            end
           end
         end
       end
@@ -192,8 +186,7 @@ defmodule Ferricstore.Store.Router.Part09 do
         reject_writes = :atomics.get(ctx.pressure_flags, 2) == 1
 
         if keydir_full or reject_writes do
-          # Allow updates to existing keys — use ETS direct check
-          if exists_fast?(ctx, key) do
+          if written_when_keydir_full?(ctx, key) do
             :ok
           else
             # Nudge MemoryGuard to run eviction immediately (async, non-blocking).
@@ -206,15 +199,18 @@ defmodule Ferricstore.Store.Router.Part09 do
         end
       end
 
+      # Keys that exist, by a direct look at the ETS table, and the approvals,
+      # budgets and effects that running Flows need to finish.
+      defp written_when_keydir_full?(ctx, key),
+        do: exists_fast?(ctx, key) or InternalKey.governance?(key)
+
       defp check_keydir_full_for_set(ctx, key, opts) do
         keydir_full = :atomics.get(ctx.pressure_flags, 1) == 1
         reject_writes = :atomics.get(ctx.pressure_flags, 2) == 1
 
         if keydir_full or reject_writes do
-          existing? = exists_fast?(ctx, key)
-
           cond do
-            existing? ->
+            written_when_keydir_full?(ctx, key) ->
               :ok
 
             opts.xx ->
@@ -319,7 +315,9 @@ defmodule Ferricstore.Store.Router.Part09 do
           when is_integer(shard_index) and shard_index >= 0 and shard_index < ctx.shard_count and
                  is_binary(value) do
         if Ferricstore.Cluster.FeatureLevel.key?(key) do
-          case raft_write(ctx, shard_index, key, {:put, key, value, 0}) do
+          write = fn -> raft_write(ctx, shard_index, key, {:put, key, value, 0}) end
+
+          case DiskAdmission.go_on(write) do
             :ok -> :ok
             {:error, _reason} = error -> error
             other -> {:error, {:feature_level_write_failed, shard_index, other}}
@@ -869,7 +867,15 @@ defmodule Ferricstore.Store.Router.Part09 do
       def single_member_writes(ctx, key, [command]) when is_binary(key),
         do: sum_single_member_results([raft_write(ctx, shard_for(ctx, key), key, command)], 0)
 
-      def single_member_writes(ctx, key, commands) when is_binary(key) and is_list(commands) do
+      def single_member_writes(ctx, key, [command | _] = commands) when is_binary(key) do
+        with :ok <- DiskAdmission.check_write(ctx, shard_for(ctx, key), key, command) do
+          DiskAdmission.go_on(fn -> single_member_chunks(ctx, key, commands) end)
+        end
+      end
+
+      def single_member_writes(_ctx, key, []) when is_binary(key), do: 0
+
+      defp single_member_chunks(ctx, key, commands) do
         commands
         |> Enum.chunk_every(@single_member_write_chunk)
         |> Enum.reduce_while(0, fn chunk, changed ->

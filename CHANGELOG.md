@@ -4,6 +4,20 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- A nearly full disk refuses every write that stores data, as it did strings:
+  hashes, lists, sets, sorted sets, streams, counters, and the commands that
+  store a result under another key. They were accepted, and could fill the disk
+  to its last byte. So were `SET` inside a `MULTI`, and in some pipelines.
+  Deletes, removals, expiries and stream acknowledgements go on, so the disk can
+  be emptied; `TDIGEST.RESET` was refused among them. The guide lists both
+  ([configuration](guides/configuration.md#which-writes-a-full-disk-refuses)).
+- A Flow that runs can finish on a node with a nearly full disk or memory. Its
+  approvals, budgets, limits, circuits and effects were refused there with
+  `ERR disk pressure` or `KEYDIR_FULL`.
+- A shard takes writes again by itself after a write to its disk failed, once
+  the disk works. One that got only `SET`s stayed blocked, as only another write
+  that succeeded ended it.
+
 ## 0.12.28 - 2026-12-27
 
 - A large disk that other programs fill no longer stops FerricStore. New Flows

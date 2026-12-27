@@ -9,7 +9,7 @@ defmodule Ferricstore.CrossShardOp do
   mutation protocol without crash-safe commit, rollback, and read snapshots.
   """
 
-  alias Ferricstore.Store.Router
+  alias Ferricstore.Store.{DiskAdmission, Router}
 
   @max_cross_shard_keys 20
   @crossslot_error {:error, "CROSSSLOT Keys in request don't hash to the same slot"}
@@ -105,7 +105,13 @@ defmodule Ferricstore.CrossShardOp do
 
     case group_keys_by_shard(ctx, keys_with_roles) do
       {:ok, shard_map} ->
-        execute_routed(ctx, shard_map, keys_with_roles, execute_fn, caller_store)
+        # The commands that write here store data under another key, some after
+        # deleting what it held.
+        written = for {key, role} <- keys_with_roles, role != :read, do: key
+
+        DiskAdmission.admit(ctx, written, fn ->
+          execute_routed(ctx, shard_map, keys_with_roles, execute_fn, caller_store)
+        end)
 
       :error ->
         @invalid_footprint_error

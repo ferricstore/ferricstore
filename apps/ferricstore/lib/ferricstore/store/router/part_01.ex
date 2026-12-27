@@ -25,6 +25,7 @@ defmodule Ferricstore.Store.Router.Part01 do
       alias Ferricstore.Store.BlobValue
       alias Ferricstore.Store.CompoundCommand
       alias Ferricstore.Store.CompoundKey
+      alias Ferricstore.Store.DiskAdmission
       alias Ferricstore.Store.Keydir
       alias Ferricstore.Store.LFU
       alias Ferricstore.Store.ListOps
@@ -564,7 +565,8 @@ defmodule Ferricstore.Store.Router.Part01 do
       # IO/WAL/read machinery remains separate from client acknowledgement policy.
       @spec raft_write(FerricStore.Instance.t(), non_neg_integer(), binary(), tuple()) :: term()
       defp raft_write(ctx, idx, key, command) do
-        with :ok <- validate_flow_owned_write_locality(ctx, idx, key, command),
+        with :ok <- DiskAdmission.check_write(ctx, idx, key, command),
+             :ok <- validate_flow_owned_write_locality(ctx, idx, key, command),
              {:ok, command} <- PolicyCommand.stamp(ctx, command) do
           cond do
             durable_raft_ctx?(ctx) ->

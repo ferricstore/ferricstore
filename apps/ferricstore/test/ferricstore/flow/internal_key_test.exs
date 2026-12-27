@@ -36,8 +36,26 @@ defmodule Ferricstore.Flow.InternalKeyTest do
 
     Enum.each(control_keys ++ cache_keys, fn key ->
       assert InternalKey.internal?(key)
+      assert InternalKey.governance?(key)
       assert {:error, @error} = InternalKey.authorize_public([key])
     end)
+  end
+
+  test "tells the governance records from Flow's other keys and from user keys" do
+    for key <- [
+          Keys.governance_effect_key("flow", "charge", "tenant"),
+          Keys.governance_ledger_key("flow", "1"),
+          Keys.governance_ledger_index_key("flow"),
+          Keys.governance_scope_key("scope"),
+          Keys.governance_approval_key("approval"),
+          Keys.governance_circuit_key("scope"),
+          Keys.governance_budget_key("scope"),
+          Keys.governance_limit_key("scope")
+        ],
+        do: assert(InternalKey.governance?(key), key)
+
+    for key <- ["f:{f}:s:flow:gov:1", "f:{tenant}:gov:b:mine", "f:{f}gov:", "gov:b:mine", ""],
+        do: refute(InternalKey.governance?(key), key)
   end
 
   test "recognizes only well-formed physical history entries" do

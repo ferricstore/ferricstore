@@ -4,11 +4,14 @@ defmodule Ferricstore.Store.DiskPressure do
 
   When a Bitcask flush fails (e.g., ENOSPC), the shard sets its IO disk pressure
   flag. The operational guard can also set a separate capacity-derived pressure
-  flag when the data directory crosses the configured reject ratio. The Router
-  write path checks both sources before accepting writes, returning an error
+  flag when the data directory crosses the configured reject ratio. Both sources
+  are checked before a write that stores data is accepted, returning an error
   instead of silently queuing data that can't be persisted.
+  `Ferricstore.Store.DiskAdmission` decides which writes those are.
 
-  IO pressure is cleared when a flush succeeds. Operational pressure is cleared
+  IO pressure is cleared when a flush succeeds, or by the shard's
+  `Ferricstore.Store.BitcaskCheckpointer` once the disk takes a file again: with
+  the writes refused, no flush might come. Operational pressure is cleared
   only by the operational guard once disk usage drops below reject level. The two
   sources are intentionally separate so proactive recovery never hides a real IO
   failure.
@@ -113,6 +116,28 @@ defmodule Ferricstore.Store.DiskPressure do
       false
     end
   end
+
+  @doc """
+  Whether the last write of a shard to its disk failed, whatever the operational
+  guard says of the space.
+
+      iex> Ferricstore.Store.DiskPressure.write_failed?(FerricStore.Instance.get(:default), 0)
+      false
+  """
+  @spec write_failed?(FerricStore.Instance.t(), non_neg_integer()) :: boolean()
+  def write_failed?(%{disk_pressure: ref}, shard_index) do
+    shard_index < :atomics.info(ref).size and :atomics.get(ref, shard_index + 1) == 1
+  end
+
+  @doc """
+  Whether any shard of the instance is under disk pressure: one cheap look for
+  a batch, which then asks for the shard of each of its writes.
+
+      iex> Ferricstore.Store.DiskPressure.any?(FerricStore.Instance.get(:default))
+      false
+  """
+  @spec any?(FerricStore.Instance.t()) :: boolean()
+  def any?(ctx), do: Enum.any?(0..(ctx.shard_count - 1), &under_pressure?(ctx, &1))
 
   defp operational_under_pressure?(%{name: :default}, shard_index),
     do: operational_under_pressure?(shard_index)

@@ -328,12 +328,47 @@ work down while there is still room to finish what is running:
 |------|--------------|--------------|
 | 80% | 80% | A warning in the log. Clean-up runs harder. |
 | 82% | 88% | New Flows are refused: `BUSY FerricStore overloaded: new Flow creates paused; retry_after_ms=2000 reason=disk_pressure` (or `rss_pressure`). They are taken again below 78% (disk) or 84% (memory). |
-| 90% | | String writes (`SET`, `MSET` and their batches) are refused: `ERR disk pressure on shard 0, rejecting write`. |
+| 90% | | Writes that store data are refused: `ERR disk pressure on shard 0, rejecting write`. See [below](#which-writes-a-full-disk-refuses). |
 | | 94% | New keys are refused: `KEYDIR_FULL cannot accept new keys, keydir RAM limit reached`. Keys that exist can be written. |
 
-Flows that exist are claimed and finished at every level, and reads go on.
+Flows that exist are claimed and finished at every level, with the approvals,
+budgets, limits, circuits and effects their steps need, and reads go on.
 
-**What counts as full.** A disk up to 64 GiB is as full as its used space says.
+#### Which Writes a Full Disk Refuses
+
+Refused at 90% is every command that stores data, whatever its type:
+
+- strings, counters and bitmaps (`SET`, `MSET`, `INCR`, `APPEND`, `SETBIT`),
+- hashes, lists, sets, sorted sets, geo and streams (`HSET`, `RPUSH`, `SADD`,
+  `ZADD`, `GEOADD`, `XADD`, `XGROUP CREATE`),
+- HyperLogLog and the probabilistic types (`PFADD`, `BF.ADD`, `TOPK.ADD`),
+- commands that store a result or move data to another key (`COPY`, `RENAME`,
+  `SUNIONSTORE`, `SORT ... STORE`, `LMOVE`, `SMOVE`). The destination keeps what
+  it held.
+- `LOCK`, `CAS`, `RATELIMIT.ADD`, `FETCH_OR_COMPUTE` for a value that is not
+  cached, and `FLOW.VALUE.PUT` of a shared value (one without an owner Flow and
+  a name).
+
+These go on, so a full disk can be emptied and work can end:
+
+- deletes and removals (`DEL`, `GETDEL`, `HDEL`, `LPOP`, `LTRIM`, `SREM`,
+  `ZREM`, `XTRIM`, `CF.DEL`),
+- expiries (`EXPIRE`, `PERSIST`, `GETEX`, `HEXPIRE`),
+- reading and acknowledging a stream in a group (`XREADGROUP`, `XACK`, `XCLAIM`),
+- `UNLOCK` and `EXTEND`.
+
+In a pipeline each command gets its own answer. A `MULTI` with one refused
+command is refused whole, before any of it runs.
+
+A deleted key frees its space on disk when its file is compacted, not at once.
+
+The same error answers these commands after a write to the disk failed, however
+much space is left. FerricStore then tries the disk every 10 seconds, and takes
+writes again once it works.
+
+#### What Counts as Full
+
+A disk up to 64 GiB is as full as its used space says.
 On a larger one, only FerricStore's own data counts, not the files of other
 programs: the guard compares what `:data_dir` holds with that and the free space
 together. With 10 GiB of its own and 90 GiB free, FerricStore uses 10% of what it
@@ -343,7 +378,7 @@ free space is judged as if the disk had 64 GiB:
 | Free space on a disk over 64 GiB | What happens |
 |------------|--------------|
 | under 11.5 GiB | New Flows are refused. |
-| under 6.4 GiB | String writes are refused. |
+| under 6.4 GiB | Writes that store data are refused. |
 
 | Option | Type | Default | Applies to | Description |
 |--------|------|---------|------------|-------------|
@@ -351,11 +386,12 @@ free space is judged as if the disk had 64 GiB:
 | `:operational_guard_interval_ms` | `integer` | `1_000` | Both | How often it looks. |
 | `:operational_disk_ratio_max_bytes` | `integer` | `68_719_476_736` | Both | The 64 GiB above. A larger number keeps more space free; one as large as the disk counts everybody's files again. |
 | `:flow_create_pause_disk_ratio`, `:flow_create_resume_disk_ratio` | `float` | `0.82`, `0.78` | Both | Where new Flows are refused, and taken again. |
-| `:operational_disk_pressure_ratio`, `:operational_disk_reject_ratio` | `float` | `0.80`, `0.90` | Both | Where clean-up runs harder, and where string writes are refused. |
+| `:operational_disk_pressure_ratio`, `:operational_disk_reject_ratio` | `float` | `0.80`, `0.90` | Both | Where clean-up runs harder, and where writes that store data are refused. |
 | `:flow_create_pause_rss_ratio`, `:flow_create_resume_rss_ratio` | `float` | `0.88`, `0.84` | Both | The same for memory: new Flows. |
 | `:operational_rss_pressure_ratio`, `:operational_rss_panic_ratio` | `float` | `0.80`, `0.94` | Both | The same for memory: clean-up, and new keys. |
 
-This node refuses new Flows under 23 GiB free, and string writes under 12.8 GiB:
+This node refuses new Flows under 23 GiB free, and writes that store data under
+12.8 GiB:
 
 ```elixir
 config :ferricstore, :operational_disk_ratio_max_bytes, 128 * 1024 * 1024 * 1024

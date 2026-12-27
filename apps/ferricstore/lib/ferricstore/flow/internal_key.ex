@@ -24,6 +24,12 @@ defmodule Ferricstore.Flow.InternalKey do
 
   def reserved?(_key), do: false
 
+  # The records of Flow governance: approvals, budgets, limits, circuits,
+  # effects and their ledger, with the catalogs and outboxes of these.
+  @spec governance?(binary()) :: boolean()
+  def governance?(key) when is_binary(key),
+    do: match?({:ok, _tag, <<":gov:", _record::binary>>}, split_flow_key(key))
+
   @spec authorize_public([term()]) :: :ok | {:error, binary()}
   def authorize_public(keys) when is_list(keys) do
     if Enum.any?(keys, &reserved?/1), do: {:error, @error}, else: :ok
