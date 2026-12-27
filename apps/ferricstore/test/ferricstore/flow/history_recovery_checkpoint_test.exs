@@ -11,6 +11,8 @@ defmodule Ferricstore.Flow.HistoryRecoveryCheckpointTest do
     OrderedIndex
   }
 
+  alias Ferricstore.Raft.WARaftSegmentReader
+
   setup do
     id = System.unique_integer([:positive])
     dir = Path.join(System.tmp_dir!(), "ferricstore-history-recovery-checkpoint-#{id}")
@@ -186,6 +188,50 @@ defmodule Ferricstore.Flow.HistoryRecoveryCheckpointTest do
 
     assert :ok = HistoryProjector.recover(ctx, 0, dir, keydir)
     assert_receive :history_policy_rebuilt
+    assert :ets.member(keydir, entry.key)
+  end
+
+  test "a Flow whose state only the replication log holds yet does not stop recovery", fixture do
+    %{ctx: ctx, dir: dir, keydir: keydir} = fixture
+    {entry, lmdb_key} = history_entry("log-only-state", "3001-1", 3001)
+    assert :ok = HistoryProjector.write_entries_sync(ctx, 0, dir, [entry], 301)
+
+    state_key = Ferricstore.Flow.Keys.state_key("log-only-state")
+
+    encoded =
+      Ferricstore.Flow.encode_record(%{
+        id: "log-only-state",
+        type: "job",
+        state: "completed",
+        version: 1,
+        attempts: 0,
+        fencing_token: 0,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        next_run_at_ms: 3,
+        priority: 0,
+        partition_key: nil,
+        root_flow_id: "log-only-state",
+        state_enter_seq: 1,
+        history_hot_max_events: 1
+      })
+
+    index = System.unique_integer([:positive])
+    log_entry = {state_key, encoded, 0}
+    :ok = WARaftSegmentReader.put_apply_projection(ctx.data_dir, 0, index, [log_entry])
+
+    on_exit(fn ->
+      WARaftSegmentReader.delete_apply_projection_entries(ctx.data_dir, 0, [{index, state_key}])
+    end)
+
+    :ets.delete_all_objects(keydir)
+    location = {:waraft_apply_projection, index}
+    :ets.insert(keydir, {state_key, nil, 0, 0, location, 0, byte_size(encoded)})
+
+    assert :ok = HistoryProjector.recover(ctx, 0, dir, keydir)
+    assert {:ok, _value} = LMDB.get(LMDB.path(dir), lmdb_key)
+
+    # The Flow's own limit keeps this event in memory; the default here is 0.
     assert :ets.member(keydir, entry.key)
   end
 

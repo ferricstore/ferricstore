@@ -13,11 +13,15 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
   alias Ferricstore.Flow.Locator
   alias Ferricstore.Flow.Query.QueryRowCodec
   alias Ferricstore.Flow.RecordIdentity
+  alias Ferricstore.Raft.WARaftSegmentReader
+  alias Ferricstore.Raft.WARaftSegmentReader.CommandValues
   alias Ferricstore.Store.BlobRef
+  alias Ferricstore.Store.BlobStore
   alias Ferricstore.Store.Shard.ETS, as: ShardETS
 
   @max_exact_integer 9_007_199_254_740_991
   @tombstone_batch_size 4_096
+  @row_attempts 10
 
   # Replays the history files in id order from `start`: an offset in file 0,
   # or {file_id, offset}. A later record of a key wins over an earlier one,
@@ -41,7 +45,12 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
       {:ok, {:ok, live_records, tombstones}} ->
         with :ok <- delete_recovered_tombstones(tombstones, recovery_ctx),
              {:ok, {entries, locations}} <-
-               recovered_history_entries(live_records, keydir, shard_data_path),
+               recovered_history_entries(
+                 live_records,
+                 keydir,
+                 shard_data_path,
+                 source_reader(instance_ctx, shard_index)
+               ),
              :ok <-
                publish_recovered_locations(
                  instance_ctx,
@@ -271,7 +280,14 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
   # A live record is {offset, value_size, expire_at_ms} in file 0, or
   # {file_id, offset, value_size, expire_at_ms}; its location keeps that shape
   # without the expiry.
-  def recovered_history_entries(live_records, keydir, shard_data_path) do
+  def recovered_history_entries(
+        live_records,
+        keydir,
+        shard_data_path,
+        read_source \\ &no_source/2
+      ) do
+    stores = {keydir, shard_data_path, read_source}
+
     live_records
     |> Enum.reduce_while({:ok, [], [], %{}}, fn
       {key, {file_id, offset, value_size, expire_at_ms}}, acc ->
@@ -279,8 +295,7 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
           key,
           {file_id, offset, value_size},
           expire_at_ms,
-          keydir,
-          shard_data_path,
+          stores,
           acc
         )
 
@@ -289,8 +304,7 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
           key,
           {offset, value_size},
           expire_at_ms,
-          keydir,
-          shard_data_path,
+          stores,
           acc
         )
 
@@ -310,13 +324,12 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
          key,
          location,
          expire_at_ms,
-         keydir,
-         shard_data_path,
+         stores,
          {:ok, entries, locations, caps}
        ) do
     case KeyCodec.parse_history_entry_key(key) do
       {:ok, history_key, event_id, event_ms} ->
-        case recovered_history_hot_cap(history_key, keydir, shard_data_path, caps) do
+        case recovered_history_hot_cap(history_key, stores, caps) do
           {:ok, history_hot_max_events, next_caps} ->
             entry = %{
               key: key,
@@ -339,13 +352,13 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
     end
   end
 
-  def recovered_history_hot_cap(history_key, keydir, shard_data_path, caps) do
+  defp recovered_history_hot_cap(history_key, stores, caps) do
     case Map.fetch(caps, history_key) do
       {:ok, max_events} ->
         {:ok, max_events, caps}
 
       :error ->
-        case load_history_hot_cap(history_key, keydir, shard_data_path) do
+        case load_history_hot_cap(history_key, stores) do
           {:ok, max_events} -> {:ok, max_events, Map.put(caps, history_key, max_events)}
           {:error, _reason} = error -> error
         end
@@ -359,10 +372,10 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
     end
   end
 
-  def load_history_hot_cap(history_key, keydir, shard_data_path) do
+  defp load_history_hot_cap(history_key, {keydir, shard_data_path, read_source}) do
     case history_state_key(history_key) do
       {:ok, state_key} ->
-        case load_history_state_record(state_key, keydir, shard_data_path) do
+        case load_history_state_record(state_key, keydir, shard_data_path, read_source) do
           {:ok, %{history_hot_max_events: max_events}}
           when is_integer(max_events) and max_events >= 0 and max_events <= @max_exact_integer ->
             {:ok, max_events}
@@ -382,10 +395,42 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
     end
   end
 
-  def load_history_state_record(state_key, keydir, shard_data_path) do
+  @doc """
+  Loads a Flow's state record from its keydir row, or from LMDB without one.
+
+  A row whose value is not in memory is served by LMDB when that holds the same
+  version, which spares the blob read. LMDB is written behind the keydir, so it
+  can be older or have nothing yet: then `read_source` reads the record from the
+  place the row names. A row that moved during the read is looked up again.
+
+  ## Examples
+
+      read_source = Recovery.source_reader(instance_ctx, 0)
+
+      {:ok, %{history_hot_max_events: 64}} =
+        Recovery.load_history_state_record(state_key, keydir, shard_data_path, read_source)
+  """
+  def load_history_state_record(
+        state_key,
+        keydir,
+        shard_data_path,
+        read_source \\ &no_source/2
+      ),
+      do: load_state_record(state_key, keydir, shard_data_path, read_source, @row_attempts)
+
+  defp load_state_record(state_key, keydir, shard_data_path, read_source, attempts) do
     case HistoryProjector.safe_ets_lookup(keydir, state_key) do
+      # Deleted; the row only hides the LMDB copy until the LMDB writer removes it.
+      [{^state_key, nil, _expire_at_ms, :flow_state_deleted, :deleted, _offset, _value_size}] ->
+        :not_found
+
       [{^state_key, _value, _expire_at_ms, _lfu, _file_id, _offset, _value_size} = row] ->
-        load_history_keydir_state_record(state_key, row, shard_data_path)
+        with {:error, _reason} = error <-
+               load_history_keydir_state_record(state_key, row, shard_data_path, read_source) do
+          if attempts > 1 and row_moved?(keydir, state_key, row),
+            do: load_state_record(state_key, keydir, shard_data_path, read_source, attempts - 1),
+            else: error
+        end
 
       [] ->
         load_lmdb_history_state_record(state_key, shard_data_path)
@@ -395,7 +440,57 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
     end
   end
 
-  defp load_history_keydir_state_record(state_key, row, shard_data_path) do
+  # The access counter changes with every read of the key; the rest only with
+  # a write, a flush, a compaction or an eviction.
+  defp row_moved?(keydir, state_key, {_key, value, expire_at_ms, _lfu, file_id, offset, size}) do
+    case HistoryProjector.safe_ets_lookup(keydir, state_key) do
+      [{^state_key, ^value, ^expire_at_ms, _now, ^file_id, ^offset, ^size}] -> false
+      _moved -> true
+    end
+  end
+
+  @doc """
+  Returns the reader `load_history_state_record/4` uses for a record's bytes.
+
+  It takes the state key and a blob ref or a replication-log location, and
+  returns the record's encoded bytes.
+
+  ## Examples
+
+      read_source = Recovery.source_reader(instance_ctx, 0)
+      {:ok, encoded} = read_source.(state_key, {:waraft_segment, 42})
+  """
+  def source_reader(%{data_dir: data_dir} = instance_ctx, shard_index)
+      when is_binary(data_dir) do
+    fn
+      _state_key, %BlobRef{} = ref ->
+        BlobStore.get(data_dir, shard_index, ref)
+
+      state_key, file_id ->
+        with {:ok, value} <-
+               WARaftSegmentReader.read_value_from_location_including_expired(
+                 instance_ctx,
+                 shard_index,
+                 file_id,
+                 state_key
+               ) do
+          read_source_blob(data_dir, shard_index, value)
+        end
+    end
+  end
+
+  def source_reader(_instance_ctx, _shard_index), do: &no_source/2
+
+  defp read_source_blob(data_dir, shard_index, value) do
+    case BlobRef.decode(value) do
+      {:ok, ref} -> BlobStore.get(data_dir, shard_index, ref)
+      :error -> {:ok, value}
+    end
+  end
+
+  defp no_source(_state_key, _source), do: :unavailable
+
+  defp load_history_keydir_state_record(state_key, row, shard_data_path, read_source) do
     case keydir_row_value(shard_data_path, row) do
       {:ok, value} ->
         case decode_owned_flow_record(value, state_key) do
@@ -408,6 +503,7 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
               state_key,
               row,
               shard_data_path,
+              read_source,
               {:error, :corrupt_history_state_record}
             )
         end
@@ -421,6 +517,7 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
           state_key,
           row,
           shard_data_path,
+          read_source,
           {:error, :corrupt_history_state_keydir_entry}
         )
     end
@@ -441,17 +538,21 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
          state_key,
          row,
          shard_data_path,
+         read_source,
          fallback
        ) do
     if indirect_history_state_row?(value, row) do
       case load_lmdb_history_query_row(state_key, shard_data_path) do
         {:ok, query_row} ->
-          if query_row_matches_keydir?(query_row, row),
-            do: {:ok, query_row.record},
-            else: {:error, :corrupt_history_query_row_location}
+          if query_row_matches_keydir?(query_row, row) do
+            {:ok, query_row.record}
+          else
+            stale = {:error, :corrupt_history_query_row_location}
+            load_source_state_record(value, state_key, row, read_source, stale)
+          end
 
         :not_found ->
-          fallback
+          load_source_state_record(value, state_key, row, read_source, fallback)
 
         {:error, _reason} = error ->
           error
@@ -459,6 +560,39 @@ defmodule Ferricstore.Flow.HistoryProjector.Recovery do
     else
       fallback
     end
+  end
+
+  defp load_source_state_record(
+         value,
+         state_key,
+         {_key, _value, expire_at_ms, _lfu, file_id, _offset, _size},
+         read_source,
+         fallback
+       ) do
+    case read_source.(state_key, record_source(value, file_id)) do
+      {:ok, encoded} ->
+        with :error <- decode_owned_flow_record(encoded, state_key),
+             do: {:error, :corrupt_history_state_record}
+
+      :unavailable ->
+        fallback
+
+      :not_found ->
+        if CommandValues.live_expire_at?(expire_at_ms, CommandValues.now_ms()),
+          do: {:error, {:history_state_read_failed, :not_found}},
+          else: :not_found
+
+      {:error, reason} ->
+        {:error, {:history_state_read_failed, reason}}
+    end
+  end
+
+  # A row that has a value here has a blob ref (indirect_history_state_row?/2).
+  defp record_source(nil, file_id), do: file_id
+
+  defp record_source(encoded_ref, _file_id) do
+    {:ok, ref} = BlobRef.decode(encoded_ref)
+    ref
   end
 
   defp indirect_history_state_row?(
