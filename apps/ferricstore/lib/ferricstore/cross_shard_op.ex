@@ -9,7 +9,7 @@ defmodule Ferricstore.CrossShardOp do
   mutation protocol without crash-safe commit, rollback, and read snapshots.
   """
 
-  alias Ferricstore.Store.Router
+  alias Ferricstore.Store.{DiskAdmission, Router}
 
   @max_cross_shard_keys 20
   @crossslot_error {:error, "CROSSSLOT Keys in request don't hash to the same slot"}
@@ -114,7 +114,9 @@ defmodule Ferricstore.CrossShardOp do
 
   defp execute_routed(ctx, shard_map, keys_with_roles, execute_fn, caller_store) do
     if map_size(shard_map) == 1 do
-      execute_same_shard(ctx, shard_map, execute_fn, caller_store)
+      admit_writes(ctx, keys_with_roles, fn ->
+        execute_same_shard(ctx, shard_map, execute_fn, caller_store)
+      end)
     else
       cond do
         Router.durable_context?(ctx) ->
@@ -124,9 +126,19 @@ defmodule Ferricstore.CrossShardOp do
           {:error, @too_many_keys_error}
 
         true ->
-          execute_standalone_cross_shard(ctx, shard_map, keys_with_roles, execute_fn)
+          admit_writes(ctx, keys_with_roles, fn ->
+            execute_standalone_cross_shard(ctx, shard_map, keys_with_roles, execute_fn)
+          end)
       end
     end
+  end
+
+  # The commands that write here store data under another key, some after
+  # deleting what it held, so a full disk refuses them before their first write.
+  # Keys that can never be written together are reported first.
+  defp admit_writes(ctx, keys_with_roles, execute_fn) do
+    written = for {key, role} <- keys_with_roles, role != :read, do: key
+    DiskAdmission.admit(ctx, written, execute_fn)
   end
 
   defp direct_store?(caller_store) do

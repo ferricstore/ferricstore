@@ -13,11 +13,17 @@ defmodule Ferricstore.Transaction.Coordinator do
   WATCH tokens use the key's logical Raft write index when available and a
   content digest for projected Bitcask values. Capture and validation are both
   ordered through the owning shard's Raft log.
+
+  ## A nearly full disk
+
+  A transaction with a command that stores data is refused whole, before any of
+  it runs. In a pipeline each such command gets the error in its place, and the
+  others run (see `Ferricstore.Store.DiskAdmission`).
   """
 
   alias Ferricstore.Commands.{PreparedCommand, TransactionPolicy}
   alias Ferricstore.Raft.Backend
-  alias Ferricstore.Store.{Router, WriteVersion}
+  alias Ferricstore.Store.{DiskAdmission, Router, WriteVersion}
   alias Ferricstore.Transaction.ExecutionEntry
 
   @type queue_entry :: PreparedCommand.t()
@@ -31,7 +37,13 @@ defmodule Ferricstore.Transaction.Coordinator do
 
     case classify_shards(queue, sandbox_namespace, watched_keys) do
       {:ok, shard_groups, write_shards} when map_size(shard_groups) == 1 ->
-        execute_single_shard(shard_groups, sandbox_namespace, watched_keys, write_shards)
+        [{shard_idx, indexed_entries}] = Map.to_list(shard_groups)
+        queue = Enum.map(indexed_entries, fn {_index, entry} -> entry end)
+
+        with :ok <- admit_queue(shard_idx, queue) do
+          command = {:tx_execute, queue, sandbox_namespace, watched_keys}
+          execute_single_shard(shard_idx, command, write_shards)
+        end
 
       {:ok, _shard_groups, _write_shards} ->
         {:error, "CROSSSLOT Keys in request don't hash to the same slot"}
@@ -49,20 +61,49 @@ defmodule Ferricstore.Transaction.Coordinator do
     ctx = FerricStore.Instance.get(:default)
 
     with {:ok, classified} <- classify_entries(queue, ctx, sandbox_namespace),
-         {:ok, groups} <- pipeline_groups(classified) do
-      execute_pipeline_groups(groups, length(queue), sandbox_namespace)
+         {:ok, groups} <- pipeline_groups(classified),
+         command_count = length(queue),
+         {groups, refused} = admit_groups(ctx, groups),
+         {:ok, results} <-
+           execute_pipeline_groups(groups, command_count - map_size(refused), sandbox_namespace) do
+      results = Map.merge(results, refused)
+      for index <- 0..(command_count - 1), do: Map.fetch!(results, index)
     end
+  end
+
+  defp admit_queue(shard_idx, queue) do
+    ctx = FerricStore.Instance.get(:default)
+
+    Enum.reduce_while(queue, :ok, fn entry, :ok ->
+      case DiskAdmission.check_command(ctx, shard_idx, entry) do
+        :ok -> {:cont, :ok}
+        refusal -> {:halt, refusal}
+      end
+    end)
+  end
+
+  # Takes the commands out of the groups that a full disk refuses, and returns
+  # their answers by index.
+  defp admit_groups(ctx, groups) do
+    Enum.reduce(groups, {groups, %{}}, fn {shard_idx, entries}, {groups, refused} ->
+      refusals =
+        for %{index: index, entry: entry} <- entries,
+            {:error, _reason} = refusal <- [DiskAdmission.check_command(ctx, shard_idx, entry)],
+            into: %{},
+            do: {index, refusal}
+
+      case Enum.reject(entries, &is_map_key(refusals, &1.index)) do
+        [] -> {Map.delete(groups, shard_idx), Map.merge(refused, refusals)}
+        admitted -> {Map.put(groups, shard_idx, admitted), Map.merge(refused, refusals)}
+      end
+    end)
   end
 
   # ---------------------------------------------------------------------------
   # Single-shard Raft execution
   # ---------------------------------------------------------------------------
 
-  defp execute_single_shard(shard_groups, sandbox_namespace, watched_keys, write_shards) do
-    [{shard_idx, indexed_entries}] = Map.to_list(shard_groups)
-    queue = Enum.map(indexed_entries, fn {_index, entry} -> entry end)
-    command = {:tx_execute, queue, sandbox_namespace, watched_keys}
-
+  defp execute_single_shard(shard_idx, command, write_shards) do
     try do
       case backend_write(shard_idx, command) do
         {:error, :noproc} ->
@@ -99,6 +140,9 @@ defmodule Ferricstore.Transaction.Coordinator do
     end
   end
 
+  defp execute_pipeline_groups(groups, 0, _sandbox_namespace) when map_size(groups) == 0,
+    do: {:ok, %{}}
+
   defp execute_pipeline_groups(groups, command_count, sandbox_namespace) do
     group_specs =
       groups
@@ -127,10 +171,7 @@ defmodule Ferricstore.Transaction.Coordinator do
         :exit, _reason -> :pipeline_rejected
       end
 
-    with {:ok, indexed_results} <-
-           index_pipeline_results(group_specs, backend_results, command_count) do
-      for index <- 0..(command_count - 1), do: Map.fetch!(indexed_results, index)
-    end
+    index_pipeline_results(group_specs, backend_results, command_count)
   end
 
   defp index_pipeline_results(group_specs, backend_results, command_count)

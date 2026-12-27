@@ -4,6 +4,7 @@ defmodule Ferricstore.Commands.Strings.Compound do
   alias Ferricstore.Commands.CompoundSnapshot
   alias Ferricstore.Commands.Strings.Delete
   alias Ferricstore.Store.CompoundKey
+  alias Ferricstore.Store.DiskAdmission
   alias Ferricstore.Store.Ops
   alias Ferricstore.Store.ReadResult
   alias Ferricstore.Store.TypeRegistry
@@ -24,6 +25,12 @@ defmodule Ferricstore.Commands.Strings.Compound do
 
   @spec replace_string_key(binary(), binary(), non_neg_integer(), map()) :: :ok | {:error, term()}
   def replace_string_key(key, value, expire_at_ms, store) do
+    DiskAdmission.admit(store, [key], fn ->
+      do_replace_string_key(key, value, expire_at_ms, store)
+    end)
+  end
+
+  defp do_replace_string_key(key, value, expire_at_ms, store) do
     case clear_data_structure_with_type(key, store) do
       {:ok, replaced_type, backup} ->
         case Ops.put(store, key, value, expire_at_ms) do

@@ -2,6 +2,7 @@ defmodule Ferricstore.Commands.Bitmap do
   alias Ferricstore.Commands.Bitmap.Args
   alias Ferricstore.Commands.Bitmap.Bits
   alias Ferricstore.Commands.Bitmap.Destination
+  alias Ferricstore.Store.DiskAdmission
   alias Ferricstore.Store.Ops
   alias Ferricstore.Store.ReadResult
 
@@ -276,9 +277,11 @@ defmodule Ferricstore.Commands.Bitmap do
   def handle("BITOP", [op_str, destkey | source_keys], store) when source_keys != [] do
     op = String.upcase(op_str)
 
-    with {:ok, result} <- execute_bitop(op, source_keys, store) do
-      write_bitop_result(store, destkey, result)
-    end
+    DiskAdmission.admit(store, [destkey], fn ->
+      with {:ok, result} <- execute_bitop(op, source_keys, store) do
+        write_bitop_result(store, destkey, result)
+      end
+    end)
   end
 
   def handle("BITOP", _args, _store) do
@@ -496,9 +499,11 @@ defmodule Ferricstore.Commands.Bitmap do
   def handle_ast(_ast, _store), do: {:error, "ERR unsupported bitmap command AST"}
 
   defp bitop_here(op, destkey, source_keys, store) do
-    with {:ok, result} <- execute_bitop_ast(op, source_keys, store) do
-      write_bitop_result(store, destkey, result)
-    end
+    DiskAdmission.admit(store, [destkey], fn ->
+      with {:ok, result} <- execute_bitop_ast(op, source_keys, store) do
+        write_bitop_result(store, destkey, result)
+      end
+    end)
   end
 
   defp bitop_args({:bitop, op, destkey, source_keys}) do

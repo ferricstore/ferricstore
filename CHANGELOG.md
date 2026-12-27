@@ -4,6 +4,29 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- A nearly full disk refuses every write that stores data, as it did strings:
+  hashes, lists, sets, sorted sets, streams, counters, and the commands that
+  store a result under another key. They were accepted, and could fill the disk
+  to its last byte. So were `SET` inside a `MULTI`, and in some pipelines.
+  Deletes, removals, expiries and stream acknowledgements go on, so the disk can
+  be emptied; `TDIGEST.RESET` was refused among them. The guide lists both
+  ([configuration](guides/configuration.md#which-writes-a-full-disk-refuses)).
+- A Flow that runs can finish on a node with a nearly full disk or memory. Its
+  approvals, budgets, limits, circuits and effects were refused there with
+  `ERR disk pressure` or `KEYDIR_FULL`.
+- `FLOW.START_AND_CLAIM` and `FLOW.RUN_STEPS_MANY` refuse a new Flow with
+  `BUSY FerricStore overloaded` where `FLOW.CREATE` does. They went on creating
+  Flows on a nearly full disk or memory; only a pipeline of
+  `FLOW.START_AND_CLAIM` was refused.
+- A shard takes writes again by itself after a write to its disk failed, once
+  the disk works. One that got only `SET`s stayed blocked, as only another write
+  that succeeded ended it.
+- A Bloom filter, Cuckoo filter or Count-Min sketch can be created again after
+  `DEL`. `BF.RESERVE`, `CF.RESERVE`, `CMS.INITBYDIM` and `CMS.INITBYPROB`
+  answered that it exists while its file was still on disk. For the same reason
+  `BF.INSERT` made it again without the given options, and `BF.INSERT` and
+  `CF.INSERT` did so with `NOCREATE`.
+
 ## 0.12.28 - 2026-12-27
 
 - A large disk that other programs fill no longer stops FerricStore. New Flows

@@ -24,7 +24,7 @@ defmodule Ferricstore.Commands.Geo do
   """
 
   alias Ferricstore.Commands.{CompoundSnapshot, Geo.Parsing, Strings.Delete}
-  alias Ferricstore.Store.{CompoundKey, Ops, ReadResult, TypeRegistry, ValueCodec}
+  alias Ferricstore.Store.{CompoundKey, DiskAdmission, Ops, ReadResult, TypeRegistry, ValueCodec}
   alias Ferricstore.Transaction.SingleCommand
 
   # Earth radius in meters (WGS-84 mean radius)
@@ -439,12 +439,18 @@ defmodule Ferricstore.Commands.Geo do
            SingleCommand.run(store, "GEOSEARCHSTORE", [key, key | search], level: 5) do
       result
     else
-      _here -> geosearchstore_here(store, key, key, opts)
+      _here ->
+        DiskAdmission.admit(store, [key], fn ->
+          geosearchstore_here(store, key, key, opts)
+        end)
     end
   end
 
-  defp geosearchstore(store, destination, source, opts),
-    do: geosearchstore_here(store, destination, source, opts)
+  defp geosearchstore(store, destination, source, opts) do
+    DiskAdmission.admit(store, [destination], fn ->
+      geosearchstore_here(store, destination, source, opts)
+    end)
+  end
 
   # Sizes go in meters, which parse back to the same floats; the unit only
   # changes how GEOSEARCH reports distances.
@@ -709,7 +715,7 @@ defmodule Ferricstore.Commands.Geo do
         end)
       )
     else
-      do_geoadd(ctx, key, pairs, [])
+      DiskAdmission.admit(ctx, [key], fn -> do_geoadd(ctx, key, pairs, []) end)
     end
   end
 
@@ -717,7 +723,7 @@ defmodule Ferricstore.Commands.Geo do
   # that runs as one replicated entry.
   defp geoadd_validated(%FerricStore.Instance{} = ctx, key, pairs, flags) do
     case Ops.compound_command(ctx, key, {:geoadd, key, flags, pairs}) do
-      :unsupported -> do_geoadd(ctx, key, pairs, flags)
+      :unsupported -> DiskAdmission.admit(ctx, [key], fn -> do_geoadd(ctx, key, pairs, flags) end)
       result -> result
     end
   end
