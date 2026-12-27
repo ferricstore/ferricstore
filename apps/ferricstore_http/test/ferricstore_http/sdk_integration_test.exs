@@ -27,6 +27,12 @@ defmodule FerricstoreHttp.SdkIntegrationTest do
     FLOW.VALUE.MGET FLOW.VALUE.PUT
   ))
 
+  # Not every SDK's scenarios send these. FLOW.RELEASE is a ferricstore2
+  # command, which FerricStore refuses as unknown.
+  @optional_flow_commands MapSet.new(~w(
+    FLOW.FORK FLOW.FORK.CANCEL FLOW.FORK.GET FLOW.RELEASE FLOW.RELEASE_MANY
+  ))
+
   test "Go SDK runs valid workflows and the complete Flow surface over TLS HTTP/2" do
     sdk_path = sdk_path!("FERRICSTORE_GO_SDK_PATH", "http_executor.go")
     context = start_http_fixture("go")
@@ -143,8 +149,15 @@ defmodule FerricstoreHttp.SdkIntegrationTest do
       |> Enum.filter(&String.starts_with?(&1, "FLOW."))
       |> MapSet.new()
 
-    assert observed == @flow_commands,
-           "#{sdk} HTTP workflows missed #{inspect(MapSet.difference(@flow_commands, observed) |> Enum.sort())} and added #{inspect(MapSet.difference(observed, @flow_commands) |> Enum.sort())}"
+    missed = MapSet.difference(@flow_commands, observed)
+
+    added =
+      observed
+      |> MapSet.difference(@flow_commands)
+      |> MapSet.difference(@optional_flow_commands)
+
+    assert {Enum.sort(missed), Enum.sort(added)} == {[], []},
+           "#{sdk} HTTP workflows missed #{inspect(Enum.sort(missed))} and added #{inspect(Enum.sort(added))}"
   end
 
   defp sdk_path!(variable, marker) do

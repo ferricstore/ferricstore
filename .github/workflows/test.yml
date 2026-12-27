@@ -653,7 +653,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: ferricstore/ferricstore-python
-          ref: v0.11.8
+          ref: v0.22.0
           path: ferricstore-python
       - uses: ./.github/actions/restore-build
       - uses: actions/setup-python@v6
@@ -684,22 +684,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: ferricstore/ferricstore-go
-          ref: v0.11.10
+          ref: v0.22.0
           path: ferricstore-go
       - uses: actions/checkout@v6
         with:
           repository: ferricstore/ferricstore-typescript
-          ref: 87d84c4e0631952ca4438f0cfb0e93b267830d6d
+          ref: v0.25.0
           path: ferricstore-typescript
       - uses: actions/checkout@v6
         with:
           repository: ferricstore/ferricstore-elixir
-          ref: v0.11.13
+          ref: v0.23.0
           path: ferricstore-elixir
       - uses: actions/checkout@v6
         with:
           repository: ferricstore/ferricstore-java
-          ref: 75b20cdd3fb0dffdddf372bd659f71e40f8e2f3f
+          ref: v0.11.0
           path: ferricstore-java
       - uses: ./.github/actions/restore-build
       - uses: actions/setup-go@v6
