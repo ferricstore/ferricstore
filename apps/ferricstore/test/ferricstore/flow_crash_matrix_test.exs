@@ -7,6 +7,8 @@ defmodule Ferricstore.FlowCrashMatrixTest do
   @moduletag timeout: 240_000
 
   alias Ferricstore.Flow.HistoryProjector
+  alias Ferricstore.Flow.HistoryProjector.{KeyCodec, Log}
+  alias Ferricstore.Flow.Keys
   alias Ferricstore.Flow.LMDBWriter
   alias Ferricstore.Raft.WARaftBackend
   alias Ferricstore.Store.Router
@@ -187,8 +189,16 @@ defmodule Ferricstore.FlowCrashMatrixTest do
     id = unique("matrix-history-flow")
     shard = flow_shard(id, partition)
 
+    # Stop at the sync that has all three events (created, claimed, completed),
+    # wherever the timer splits them: what a killed projector had not written
+    # comes back only on a node restart.
+    fault =
+      install_blocking_fault(
+        :after_flow_history_fsync,
+        &(logged_events(&1.file_path, id, partition) == 3)
+      )
+
     create_and_complete(type, partition, id, result: :binary.copy("history-result:", 128))
-    fault = install_blocking_fault(:after_flow_history_fsync)
 
     op =
       start_unlinked(fn ->
@@ -200,7 +210,9 @@ defmodule Ferricstore.FlowCrashMatrixTest do
     kill_process(pid)
     shutdown_op(op)
     ctx = FerricStore.Instance.get(:default)
-    wait_named_restart(HistoryProjector.name(ctx, shard), pid)
+    projector_name = HistoryProjector.name(ctx, shard)
+    wait_named_restart(projector_name, pid)
+    restarted = Process.whereis(projector_name)
 
     # WARaft asks the restarted projector for the history of what it applied,
     # which the killed projector had synced but not published. Left to timing
@@ -240,6 +252,10 @@ defmodule Ferricstore.FlowCrashMatrixTest do
       300,
       100
     )
+
+    # It started once. It used to call the Flow's state corrupt until LMDB held
+    # it, and each failed start took one of the shard supervisor's restarts.
+    assert Process.whereis(projector_name) == restarted
   end
 
   test "blob GC crash after live-ref scan does not delete live Flow blobs" do
@@ -389,6 +405,20 @@ defmodule Ferricstore.FlowCrashMatrixTest do
       300,
       100
     )
+  end
+
+  defp logged_events(file_path, id, partition) do
+    history_key = Keys.history_key(id, partition)
+
+    {:ok, events} =
+      Log.reduce_metadata_pages_buffered(file_path, 0, 0, fn {key, _, _, _, _}, count ->
+        case KeyCodec.parse_history_entry_key(key) do
+          {:ok, ^history_key, _event_id, _event_ms} -> count + 1
+          _other -> count
+        end
+      end)
+
+    events
   end
 
   defp create_and_complete(type, partition, id, opts) do
