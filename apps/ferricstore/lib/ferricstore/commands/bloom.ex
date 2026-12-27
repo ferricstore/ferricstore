@@ -24,6 +24,7 @@ defmodule Ferricstore.Commands.Bloom do
   alias Ferricstore.Bitcask.{Async, NIF}
   alias Ferricstore.Commands.ProbType
   alias Ferricstore.ProbFile
+  alias Ferricstore.Store.Ops
   alias Ferricstore.TermCodec
 
   @prob_read_timeout_ms 5_000
@@ -213,7 +214,7 @@ defmodule Ferricstore.Commands.Bloom do
   # refused.
   defp ensure_insert_filter(key, opts, store) do
     cond do
-      bloom_file_exists?(key, store) ->
+      bloom_exists?(key, store) ->
         :ok
 
       not opts.create ->
@@ -504,7 +505,7 @@ defmodule Ferricstore.Commands.Bloom do
 
   defp check_bloom_not_exists(key, store) do
     case ProbType.check_create(key, :bloom, store) do
-      :ok -> if bloom_file_exists?(key, store), do: {:error, "ERR item exists"}, else: :ok
+      :ok -> if bloom_exists?(key, store), do: {:error, "ERR item exists"}, else: :ok
       {:error, :exists} -> {:error, "ERR item exists"}
       {:error, _} = error -> error
     end
@@ -643,16 +644,11 @@ defmodule Ferricstore.Commands.Bloom do
     Path.join(shard_path, "prob")
   end
 
-  defp bloom_file_exists?(key, store) do
-    case Map.get(store, :exists?) do
-      nil ->
-        path = prob_path(store, key, "bloom")
-        Ferricstore.FS.exists?(path)
-
-      exists_fn ->
-        exists_fn.(key)
-    end
-  end
+  # The key says whether it exists. Its file can be there after the key is
+  # deleted, so it is asked only for a store without keys.
+  defp bloom_exists?(key, store) when is_struct(store), do: Ops.exists?(store, key)
+  defp bloom_exists?(key, %{exists?: exists?}), do: exists?.(key)
+  defp bloom_exists?(key, store), do: Ferricstore.FS.exists?(prob_path(store, key, "bloom"))
 
   defp normalize_add_result({:ok, result}), do: result
 

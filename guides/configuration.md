@@ -331,8 +331,9 @@ work down while there is still room to finish what is running:
 | 90% | | Writes that store data are refused: `ERR disk pressure on shard 0, rejecting write`. See [below](#which-writes-a-full-disk-refuses). |
 | | 94% | New keys are refused: `KEYDIR_FULL cannot accept new keys, keydir RAM limit reached`. Keys that exist can be written. |
 
-Flows that exist are claimed and finished at every level, with the approvals,
-budgets, limits, circuits and effects their steps need, and reads go on.
+Flows that exist are claimed and finished at every level, with the children they
+spawn and the approvals, budgets, limits, circuits and effects their steps need,
+and reads go on.
 
 #### Which Writes a Full Disk Refuses
 

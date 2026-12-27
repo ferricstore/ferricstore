@@ -396,7 +396,7 @@ defmodule Ferricstore.Store.BitcaskCheckpointer do
       # Random bytes, so a file system that compresses needs the space too.
       File.write(path, :crypto.strong_rand_bytes(@probe_bytes), [:raw, :sync]) == :ok
     after
-      File.rm(path)
+      Ferricstore.FS.rm(path)
     end
   end
 

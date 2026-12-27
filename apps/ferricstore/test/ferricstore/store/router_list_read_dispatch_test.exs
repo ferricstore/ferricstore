@@ -25,7 +25,8 @@ defmodule Ferricstore.Store.RouterListReadDispatchTest do
       name: :router_list_read_probe,
       shard_count: 1,
       shard_names: {probe},
-      slot_map: List.duplicate(0, SlotMap.num_slots()) |> List.to_tuple()
+      slot_map: List.duplicate(0, SlotMap.num_slots()) |> List.to_tuple(),
+      disk_pressure: :atomics.new(1, signed: false)
     }
 
     {:ok, ctx: ctx}

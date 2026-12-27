@@ -14,9 +14,18 @@ All notable changes to FerricStore will be documented here.
 - A Flow that runs can finish on a node with a nearly full disk or memory. Its
   approvals, budgets, limits, circuits and effects were refused there with
   `ERR disk pressure` or `KEYDIR_FULL`.
+- `FLOW.START_AND_CLAIM` and `FLOW.RUN_STEPS_MANY` refuse a new Flow with
+  `BUSY FerricStore overloaded` where `FLOW.CREATE` does. They went on creating
+  Flows on a nearly full disk or memory; only a pipeline of
+  `FLOW.START_AND_CLAIM` was refused.
 - A shard takes writes again by itself after a write to its disk failed, once
   the disk works. One that got only `SET`s stayed blocked, as only another write
   that succeeded ended it.
+- A Bloom filter, Cuckoo filter or Count-Min sketch can be created again after
+  `DEL`. `BF.RESERVE`, `CF.RESERVE`, `CMS.INITBYDIM` and `CMS.INITBYPROB`
+  answered that it exists while its file was still on disk. For the same reason
+  `BF.INSERT` made it again without the given options, and `BF.INSERT` and
+  `CF.INSERT` did so with `NOCREATE`.
 
 ## 0.12.28 - 2026-12-27
 

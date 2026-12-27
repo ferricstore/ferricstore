@@ -1358,11 +1358,16 @@ defmodule Ferricstore.Store.Router.Part07 do
       def flow_start_and_claim(ctx, %{id: id} = attrs) when is_binary(id) do
         key = Ferricstore.Flow.Keys.state_key(id, Map.get(attrs, :partition_key))
 
-        if byte_size(key) > @max_key_size do
-          {:error, "ERR key too large (max #{@max_key_size} bytes)"}
-        else
-          idx = shard_for(ctx, key)
-          raft_write(ctx, idx, key, {:flow_start_and_claim, key, attrs})
+        cond do
+          byte_size(key) > @max_key_size ->
+            {:error, "ERR key too large (max #{@max_key_size} bytes)"}
+
+          flow_create_admission_rejected?(ctx, key) ->
+            flow_create_overloaded_error()
+
+          true ->
+            idx = shard_for(ctx, key)
+            raft_write(ctx, idx, key, {:flow_start_and_claim, key, attrs})
         end
       end
 
@@ -1370,7 +1375,11 @@ defmodule Ferricstore.Store.Router.Part07 do
       def flow_run_steps_many(_ctx, []), do: :ok
 
       def flow_run_steps_many(ctx, attrs_list) when is_list(attrs_list) do
-        flow_many_by_shard(ctx, attrs_list, :flow_run_steps_many, "__run_steps_batch__")
+        if flow_create_many_admission_rejected?(ctx, attrs_list, nil) do
+          flow_create_overloaded_error(length(attrs_list))
+        else
+          flow_many_by_shard(ctx, attrs_list, :flow_run_steps_many, "__run_steps_batch__")
+        end
       end
 
       @doc false

@@ -165,7 +165,8 @@ defmodule Ferricstore.Flow.ClaimUnknownOutcomeTest do
       shard_count: length(shards),
       shard_names: List.to_tuple(shards),
       keydir_refs: List.to_tuple(keydirs),
-      slot_map: Ferricstore.Store.SlotMap.build_uniform(length(shards))
+      slot_map: Ferricstore.Store.SlotMap.build_uniform(length(shards)),
+      disk_pressure: :atomics.new(length(shards), signed: false)
     }
   end
 end

@@ -10,6 +10,7 @@ defmodule Ferricstore.Commands.CMS do
   alias Ferricstore.Bitcask.{Async, NIF}
   alias Ferricstore.Commands.{ProbParameters, ProbType}
   alias Ferricstore.ProbFile
+  alias Ferricstore.Store.Ops
 
   @prob_read_timeout_ms 5_000
   @max_cms_depth 1_024
@@ -380,18 +381,17 @@ defmodule Ferricstore.Commands.CMS do
 
   defp check_not_exists(key, store) do
     case ProbType.check_create(key, :cms, store) do
-      :ok -> if cms_file_exists?(key, store), do: {:error, "ERR item already exists"}, else: :ok
+      :ok -> if cms_exists?(key, store), do: {:error, "ERR item already exists"}, else: :ok
       {:error, :exists} -> {:error, "ERR item already exists"}
       {:error, _} = error -> error
     end
   end
 
-  defp cms_file_exists?(key, store) do
-    case Map.get(store, :exists?) do
-      nil -> Ferricstore.FS.exists?(prob_path(store, key, "cms"))
-      exists_fn -> exists_fn.(key)
-    end
-  end
+  # The key says whether it exists. Its file can be there after the key is
+  # deleted, so it is asked only for a store without keys.
+  defp cms_exists?(key, store) when is_struct(store), do: Ops.exists?(store, key)
+  defp cms_exists?(key, %{exists?: exists?}), do: exists?.(key)
+  defp cms_exists?(key, store), do: Ferricstore.FS.exists?(prob_path(store, key, "cms"))
 
   defp cms_file_info_for_key(store, key) do
     path = prob_path(store, key, "cms")
