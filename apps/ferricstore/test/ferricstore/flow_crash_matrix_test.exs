@@ -200,7 +200,9 @@ defmodule Ferricstore.FlowCrashMatrixTest do
     kill_process(pid)
     shutdown_op(op)
     ctx = FerricStore.Instance.get(:default)
-    wait_named_restart(HistoryProjector.name(ctx, shard), pid)
+    projector_name = HistoryProjector.name(ctx, shard)
+    wait_named_restart(projector_name, pid)
+    restarted = Process.whereis(projector_name)
 
     # WARaft asks the restarted projector for the history of what it applied,
     # which the killed projector had synced but not published. Left to timing
@@ -240,6 +242,10 @@ defmodule Ferricstore.FlowCrashMatrixTest do
       300,
       100
     )
+
+    # It started once. It used to call the Flow's state corrupt until LMDB held
+    # it, and each failed start took one of the shard supervisor's restarts.
+    assert Process.whereis(projector_name) == restarted
   end
 
   test "blob GC crash after live-ref scan does not delete live Flow blobs" do

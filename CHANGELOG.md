@@ -4,6 +4,12 @@ All notable changes to FerricStore will be documented here.
 
 ## Unreleased
 
+- A crash of the process that writes Flow history could stop all shards of a
+  node. When it restarted, it took a Flow's state for corrupt if the index store
+  had no current copy of it yet, or if the Flow had just been deleted. It then
+  failed to start again and again, until the node gave up. It now reads the
+  state from the replication log.
+
 ## 0.12.28 - 2026-12-27
 
 - A large disk that other programs fill no longer stops FerricStore. New Flows
